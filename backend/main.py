@@ -69,9 +69,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 允许的前端来源：本地开发默认 localhost:3000；部署时通过环境变量
+# FUND_ANALYZER_CORS_ORIGINS 指定（多个来源用英文逗号分隔）。
+_cors_origins = [
+    _origin.strip()
+    for _origin in os.environ.get(
+        "FUND_ANALYZER_CORS_ORIGINS", "http://localhost:3000"
+    ).split(",")
+    if _origin.strip()
+] or ["http://localhost:3000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
