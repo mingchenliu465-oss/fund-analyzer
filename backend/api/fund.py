@@ -123,7 +123,10 @@ def get_fund_nav_history(
     for index, (_, row) in enumerate(df.iterrows()):
         dt = row["净值日期"]
         nav = float(row["单位净值"])
-        label = dt.strftime("%Y-%m" if period in (NavPeriod.ONE_YEAR, NavPeriod.THREE_YEAR) else "%m-%d")
+        # 日期必须是完整 ISO 日期：这个接口的消费方是详情页净值折线图
+        # （lightweight-charts 按真实日期定位），旧的 %Y-%m / %m-%d 标签会让
+        # 同月/同日的多个净值点撞成一个时间点，曲线根本画不出来。
+        label = dt.strftime("%Y-%m-%d")
         points.append(
             NavPoint(
                 date=label,

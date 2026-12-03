@@ -49,6 +49,8 @@ import {
   getFundDetail,
   getFundDrawdownHistory,
   getFundKlineHistory,
+  getFundNavHistory,
+  KlinePoint,
   getFundStatisticsAudit,
   getHoldStructure,
   getPeerComparison,
@@ -126,6 +128,34 @@ export default function FundDetailPage() {
     retry: 0,
     placeholderData: keepPreviousData,
   });
+
+  // 场外基金没有场内行情、永远拿不到 K 线：走势图改用净值历史画折线，
+  // 数据走 /nav-history（按 chartRange 取点）。此前页面只查 K 线，场外
+  // 基金这块必然恒空，与卡片文案承诺的“净值折线”不符。
+  const { data: navData = [], isFetching: navFetching, isError: navError } = useQuery({
+    queryKey: ["nav-history", code, chartRange],
+    queryFn: () => getFundNavHistory(code, chartRange),
+    enabled: !!fund && fund.code === code && !exchangeTraded,
+    staleTime: 5 * 60 * 1000,
+    retry: 0,
+    placeholderData: keepPreviousData,
+  });
+
+  // 折线模式只读 close：把单位净值如实映射为折线点（OHLC 全等净值，
+  // 不构造任何不存在的开/高/低），成交量为 null（场外无场内成交量）。
+  const chartData: KlinePoint[] = exchangeTraded
+    ? klineData
+    : navData.map((p) => ({
+        date: p.date,
+        open: p.nav,
+        high: p.nav,
+        low: p.nav,
+        close: p.nav,
+        volume: null,
+        turnover: null,
+      }));
+  const chartFetching = exchangeTraded ? klineFetching : navFetching;
+  const chartError = exchangeTraded ? klineError : navError;
 
   // ── React Query: 回撤数据（按 code + period 缓存）──
   const { data: drawdownData = [] } = useQuery({
@@ -484,7 +514,8 @@ export default function FundDetailPage() {
             </p>
           </div>
           <div className="flex flex-col gap-2">
-            {/* 周期 */}
+            {/* 周期（日/周/月K 仅场内有意义；场外净值只有时间范围） */}
+            {exchangeTraded && (
             <div className="flex flex-wrap gap-1 rounded-xl border border-border bg-muted/40 p-1">
               {PERIODS.map((p) => (
                 <button
@@ -501,13 +532,14 @@ export default function FundDetailPage() {
                 </button>
               ))}
             </div>
+            )}
             {/* 时间范围 */}
             <div className="flex flex-wrap gap-1 rounded-xl border border-border bg-muted/40 p-1">
               {RANGES.map((r) => (
                 <button
                   key={r.key}
                   onClick={() => setChartRange(r.key)}
-                  disabled={klineFetching}
+                  disabled={chartFetching}
                   className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
                     chartRange === r.key
                       ? "bg-background shadow-sm text-foreground"
@@ -522,18 +554,19 @@ export default function FundDetailPage() {
         </div>
 
         <div className="h-[320px] w-full">
-          {klineData.length > 0 ? (
+          {chartData.length > 0 ? (
             <KLineChart
-              key={`${code}-${period}`}
-              data={klineData}
+              key={exchangeTraded ? `${code}-${period}` : `${code}-nav-${chartRange}`}
+              data={chartData}
               fundType={fund.type}
               code={code}
-              period={period}
+              period={exchangeTraded ? period : "日K"}
               chartRange={chartRange}
+              chartMode={exchangeTraded ? undefined : "line"}
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              {klineError ? "数据暂时不可用，请重新加载。" : "暂无真实数据。"}
+              {chartError ? "数据暂时不可用，请重新加载。" : "暂无真实数据。"}
             </div>
           )}
         </div>
