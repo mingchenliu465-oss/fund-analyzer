@@ -43,6 +43,18 @@ def _is_etf(code: str) -> bool:
     return fund_service._is_etf_code(code)
 
 
+# 场内交易基金的代码段（深市 15/16、上交所 50/51/56/58 开头）。
+# 这些代码段由交易所预留给场内基金，与股票、指数代码不重叠，因此拿这类
+# 代码去行情源试取是安全的：取不到只会返回空，不会把同号股票/指数的行情
+# 误当成基金 K 线。注意这只是“可以试取行情”的门槛，不是 ETF 判定 ——
+# ETF 身份仍以 fund_service 的名录为准，净值口径完全不受本门槛影响。
+_EXCHANGE_TRADED_PREFIXES = ("15", "16", "50", "51", "56", "58")
+
+
+def _may_have_exchange_price(code: str) -> bool:
+    return code.strip().startswith(_EXCHANGE_TRADED_PREFIXES)
+
+
 def _format_date(dt: datetime, period: NavPeriod) -> str:
     if period in (NavPeriod.MONTHLY, NavPeriod.YEARLY, NavPeriod.ONE_YEAR, NavPeriod.THREE_YEAR):
         return dt.strftime("%Y-%m")
@@ -122,6 +134,18 @@ _ETF_FULL_DAYS = 5475
 
 def _etf_kline(code: str, period: NavPeriod) -> list[KlinePoint]:
     """场内 ETF 的 K 线：数据来源是**二级市场行情**，不是基金净值。"""
+    from services import fund_service
+
+    df = fund_service._fetch_etf_price_history(code, days=_ETF_FULL_DAYS)
+    return _resample_to_kline(df, period)
+
+
+def _lof_kline(code: str, period: NavPeriod) -> list[KlinePoint]:
+    """场内 LOF 的 K 线：与 ETF 一样是**二级市场行情**（成交价），不是净值。
+
+    LOF 在交易所挂牌，有真实 OHLCV；取不到行情时上游返回空帧，
+    `_resample_to_kline` 随之返回空列表 —— 绝不回退到用净值伪造。
+    """
     from services import fund_service
 
     df = fund_service._fetch_etf_price_history(code, days=_ETF_FULL_DAYS)
@@ -267,10 +291,13 @@ def kline(
       "初始可视窗口"控制，用户缩小图表即可看到更早历史（修复缩放问题）。
 
     场内 ETF: 真实二级市场 OHLCV（来自 _fetch_etf_price_history，纯市价）。
-    开放基金/LOF: 没有真实 OHLCV，返回空列表；应使用净值历史接口。
+    场内 LOF: 同样在交易所挂牌，一样有真实二级市场 OHLCV，走市价 K 线；
+    代码段不在场内预留段内的基金不试取行情，避免同号股票/指数行情串入。
+    开放基金: 没有真实 OHLCV，返回空列表；应使用净值历史接口。
 
     ETF 身份查真实名录（fund_service._is_etf_code），不用代码前缀猜 ——
     前缀法会把 LOF 与场外基金（如 519066）当成 ETF，从而拿市场价充当净值。
+    这里对 LOF 放行的是 K 线这一条市价通道，净值通道不受影响。
     """
     from services import fund_service
 
@@ -283,7 +310,17 @@ def kline(
     if _is_etf(upper):
         return _etf_kline(upper, period)
 
-    # 开放基金/LOF: 只有净值、没有 OHLC，_resample_to_kline 会返回空列表，
+    # 场内 LOF: 与 ETF 一样有真实二级市场 OHLCV，走市价 K 线。
+    # 行情取不到（未上市、数据源不可用）时 _lof_kline 返回空列表，
+    # 由前端如实显示暂无数据，绝不用净值伪造 K 线。
+    if _may_have_exchange_price(upper):
+        try:
+            return _lof_kline(upper, period)
+        except Exception as exc:
+            logger.warning("lof kline fetch failed for %s: %s", upper, exc)
+            return []
+
+    # 开放基金: 只有净值、没有 OHLC，_resample_to_kline 会返回空列表，
     # 由前端显示"历史行情暂不可用"，而不是编造 K 线。
     try:
         nav_df = fund_service._fetch_nav_history(upper)

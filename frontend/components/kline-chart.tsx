@@ -27,12 +27,17 @@ interface KLineChartProps {
   chartRange?: string; // 时间范围（1M/3M/6M/1Y/3Y），控制初始可见窗口
 }
 
-// 场内 ETF 代码前缀（与后端 fund_service._is_etf_code 保持一致，唯一真源）
-function isEtfCode(code: string | undefined): boolean {
+// 场内交易基金代码段（ETF/LOF 均在交易所挂牌，与后端 market_service 的
+// 行情门槛一致）：命中说明该代码有交易所报价，图表用蜡烛图渲染。
+export function isExchangeTradedCode(code: string | undefined): boolean {
   if (!code) return false;
   const c = code.trim();
   if (c.length !== 6) return false;
-  return /^(51|56|58|15|16)/.test(c);
+  return /^(51|56|58|50|15|16)/.test(c);
+}
+
+function isEtfCode(code: string | undefined): boolean {
+  return isExchangeTradedCode(code);
 }
 
 // 初始可见窗口条数：周期 × 时间范围 → 需显示的 bar 数（近似交易日）

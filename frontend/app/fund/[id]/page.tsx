@@ -35,7 +35,7 @@ import { MetricCard } from "@/components/metric-card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { KLineChart } from "@/components/kline-chart";
+import { KLineChart, isExchangeTradedCode } from "@/components/kline-chart";
 import { DrawdownChart } from "@/components/drawdown-chart";
 import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
@@ -111,6 +111,11 @@ export default function FundDetailPage() {
   useEffect(() => {
     if (fund) recordBrowsedFund(fund);
   }, [fund]);
+
+  // 场内交易（ETF/LOF）走市价 K 线，场外基金只有净值。LOF 的类型字段
+  // 不是 "ETF"，靠代码段识别（与 KLineChart 的渲染判定共用同一真源）。
+  const exchangeTraded = fund?.type === "ETF" || isExchangeTradedCode(code);
+  const isLof = exchangeTraded && fund?.type !== "ETF";
 
   // ── React Query: K 线/净值走势数据（按 code + period 缓存，range 为纯视图状态）──
   const { data: klineData = [], isFetching: klineFetching, isError: klineError } = useQuery({
@@ -468,12 +473,14 @@ export default function FundDetailPage() {
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
             <h3 className="text-base font-semibold tracking-tight">
-              {fund.type === "ETF" ? "K线走势" : "净值走势"}
+              {exchangeTraded ? "K线走势" : "净值走势"}
             </h3>
             <p className="text-xs text-muted-foreground">
               {fund.type === "ETF"
                 ? "红涨绿跌 · OHLC 蜡烛图 · 实时行情"
-                : "净值折线 · 日/周/月度净值点 · T-1净值，交易日盘后更新"}
+                : isLof
+                  ? "红涨绿跌 · OHLC 蜡烛图 · 场内交易价格（非净值）"
+                  : "净值折线 · 日/周/月度净值点 · T-1净值，交易日盘后更新"}
             </p>
           </div>
           <div className="flex flex-col gap-2">
@@ -533,7 +540,9 @@ export default function FundDetailPage() {
         <p className="mt-2 text-[11px] text-muted-foreground">
           {fund.type === "ETF"
             ? "ETF 为场内实时行情（含开/高/低/收与成交量），盘中实时更新。"
-            : "场外基金每个交易日仅一个单位净值，此处展示净值走势（非 K 线）；净值为 T-1，交易日盘后更新。数据源不可用时此处不会显示任何替代数据。"}
+            : isLof
+              ? "LOF 在交易所挂牌交易，此处展示场内行情（开/高/低/收与成交量）；场内价格与基金净值是两个数，差额为折溢价，净值见页面上方。数据源不可用时此处不会显示任何替代数据。"
+              : "场外基金每个交易日仅一个单位净值，此处展示净值走势（非 K 线）；净值为 T-1，交易日盘后更新。数据源不可用时此处不会显示任何替代数据。"}
         </p>
       </motion.div>
 

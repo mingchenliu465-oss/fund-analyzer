@@ -278,8 +278,8 @@ def test_nav_history_returns_nav_not_market_price():
     assert list(result["单位净值"]) == [4.75, 4.76]
 
 
-def test_kline_routes_etf_to_price_and_lof_to_nav():
-    """ETF → 市价 K 线；LOF → 没有 OHLC，返回空而不是把净值画成 K 线。"""
+def test_kline_routes_exchange_traded_funds_to_price():
+    """ETF/LOF → 真实市价 K 线（收盘价来自市价，不是净值）。"""
     price = price_frame([4.60, 4.62, 4.63])
     nav = nav_frame([4.75, 4.76, 4.77], [2.03, 2.04, 2.05])
 
@@ -292,7 +292,20 @@ def test_kline_routes_etf_to_price_and_lof_to_nav():
     assert etf_points, "ETF 应返回真实市价 K 线"
     assert etf_points[-1].close == pytest.approx(4.63)
 
-    assert lof_points == [], "LOF 没有 OHLC，不得用净值伪造 K 线"
+    assert lof_points, "LOF 在交易所挂牌，应返回真实市价 K 线"
+    assert lof_points[-1].close == pytest.approx(4.63), "LOF K 线收盘价必须来自市价"
+    assert lof_points[-1].close != pytest.approx(4.77), "LOF K 线不得来自净值"
+
+
+def test_kline_lof_without_exchange_price_is_empty():
+    """LOF 行情取不到 → 返回空，而不是把净值画成 K 线。"""
+    empty_price = price_frame([4.60]).iloc[0:0]
+    nav = nav_frame([4.75, 4.76, 4.77], [2.03, 2.04, 2.05])
+
+    with patch.object(fund_service, "_etf_registry", return_value=registry(ETF_CODE)), patch.object(
+        fund_service, "_fetch_etf_price_history", return_value=empty_price
+    ), patch.object(fund_service, "_fetch_nav_history", return_value=nav):
+        assert market_service.kline(LOF_CODE, NavPeriod.DAILY, "1Y") == []
 
 
 def test_market_service_etf_detection_delegates_to_registry():
