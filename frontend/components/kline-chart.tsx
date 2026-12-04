@@ -131,14 +131,18 @@ export function KLineChart({ data, fundType, chartMode, code, period, chartRange
   const dataLengthRef = useRef(0);
 
   const applyVisibleRange = useCallback(
-    (chart: IChartApi) => {
-      const n = dataLengthRef.current;
-      if (n === 0) return;
+    (chart: IChartApi, totalPoints?: number) => {
+      const n = totalPoints ?? dataLengthRef.current;
+      if (n <= 0) return;
       const bars = visibleBarsFor(period, chartRange);
-      chart.timeScale().setVisibleLogicalRange({
-        from: Math.max(0, n - bars),
-        to: n + 0.5,
-      });
+      if (n <= bars) {
+        chart.timeScale().fitContent();
+      } else {
+        chart.timeScale().setVisibleLogicalRange({
+          from: n - bars,
+          to: n + 0.5,
+        });
+      }
     },
     [period, chartRange]
   );
@@ -330,7 +334,7 @@ export function KLineChart({ data, fundType, chartMode, code, period, chartRange
 
     // 保存数据条数并设置初始可见窗口（按周期×时间范围显示最近一段，而非 fitContent 显示全部）
     dataLengthRef.current = deduped.length;
-    applyVisibleRange(chart);
+    applyVisibleRange(chart, deduped.length);
   }, [data, isETF, applyVisibleRange]);
 
   // ── 时间范围变化：仅调整可视窗口，不重建 series、不强制覆盖用户缩放 ──
