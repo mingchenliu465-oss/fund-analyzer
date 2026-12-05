@@ -878,6 +878,11 @@ def attribution() -> dict:
 # 自动定投（定投计划 → 自动生成日期/取净值/算份额 → 批量入库）
 # ---------------------------------------------------------------------------
 
+# 基金通常每个交易日公布净值。14 个自然日覆盖周末和春节等长假，
+# 并留出余量（如 2026 年春节连同前一周六连续休市 10 天）。
+_DRIP_MAX_NAV_AGE_DAYS = 14
+
+
 def _generate_drip_dates(start_date: str, end_date: str, frequency: str, schedule_day: int) -> list[str]:
     """生成定投日期序列（yyyy-mm-dd 升序）。
 
@@ -929,8 +934,8 @@ def _generate_drip_dates(start_date: str, end_date: str, frequency: str, schedul
     return dates
 
 
-def _lookup_nav_on(df, target_iso: str) -> float | None:
-    """在净值历史 DataFrame 中，找 定投日或之前最近一个交易日的单位净值。
+def _lookup_nav_on(df, target_iso: str) -> tuple[float, date] | None:
+    """找定投日或之前最近一个交易日的单位净值及净值日期。
 
     df 需含"净值日期"(datetime) 与"单位净值"列，且已按日期升序。
     """
@@ -942,7 +947,8 @@ def _lookup_nav_on(df, target_iso: str) -> float | None:
     mask = df["净值日期"] <= target
     if not mask.any():
         return None
-    return float(df.loc[mask, "单位净值"].iloc[-1])
+    row = df.loc[mask].iloc[-1]
+    return float(row["单位净值"]), row["净值日期"].date()
 
 
 def auto_drip(data: DripCreate) -> dict:
@@ -979,9 +985,14 @@ def auto_drip(data: DripCreate) -> dict:
     skipped: list[dict] = []
     try:
         for d in dates:
-            nav = _lookup_nav_on(nav_df, d) if nav_df is not None else None
-            if nav is None or nav <= 0:
+            quote = _lookup_nav_on(nav_df, d)
+            if quote is None or quote[0] <= 0:
                 skipped.append({"date": d, "reason": f"定投日 {d} 无可用净值（可能是非交易日或数据缺失）"})
+                continue
+            nav, nav_date = quote
+            nav_age = (date.fromisoformat(d) - nav_date).days
+            if nav_age > _DRIP_MAX_NAV_AGE_DAYS:
+                skipped.append({"date": d, "reason": f"最近净值日期为 {nav_date}，距定投日 {nav_age} 天，净值已过期"})
                 continue
             shares = round(data.amount / nav, 2)
             notes = data.notes or f"自动定投 {d}"
