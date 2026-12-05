@@ -207,6 +207,8 @@ export interface HoldingItem {
   is_sold: boolean;
   sell_date: string | null;
   sell_amount: number | null;
+  sell_amount_auto?: number | null;
+  sell_amount_adjusted?: boolean;
   sell_nav: number | null;
   current_nav: number | null;
   current_value: number | null;
@@ -362,7 +364,7 @@ export interface HoldStructure {
 
 export interface SellFormData {
   sell_date: string;
-  sell_amount: number;
+  sell_amount: number | null;
   sell_nav: number;
 }
 
@@ -741,7 +743,7 @@ export async function createHolding(data: HoldingCreate): Promise<HoldingItem> {
   });
 }
 
-export async function sellHolding(id: number, data: { sell_date: string; sell_amount: number; sell_nav: number }): Promise<HoldingItem> {
+export async function sellHolding(id: number, data: { sell_date: string; sell_amount: number | null; sell_nav: number }): Promise<HoldingItem> {
   return fetchJson<HoldingItem>(`/api/portfolio/holdings/${id}/sell`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
