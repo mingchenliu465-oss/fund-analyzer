@@ -666,7 +666,6 @@ export default function FundDetailPage() {
                 />
                 <Legend
                   verticalAlign="bottom"
-                  height={36}
                   iconType="circle"
                   formatter={(value: string) => (
                     <span className="text-xs text-muted-foreground">{value}</span>
