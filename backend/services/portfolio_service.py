@@ -13,6 +13,7 @@ import logging
 import math
 import statistics
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -345,17 +346,17 @@ def add_holding(data: HoldingCreate) -> HoldingItem:
 
 
 def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
-    conn = get_connection()
-    conn.execute(
-        """UPDATE holdings SET is_sold = 1, sell_date = ?, sell_amount = ?, sell_nav = ?
-           WHERE id = ?""",
-        [data.sell_date, data.sell_amount, data.sell_nav, holding_id],
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM holdings WHERE id = ?", [holding_id]).fetchone()
-    conn.close()
-    if not row:
-        return None
+    with closing(get_connection()) as conn, conn:
+        updated = conn.execute(
+            """UPDATE holdings SET is_sold = 1, sell_date = ?, sell_amount = ?, sell_nav = ?
+               WHERE id = ? AND COALESCE(is_sold, 0) = 0""",
+            [data.sell_date, data.sell_amount, data.sell_nav, holding_id],
+        ).rowcount
+        row = conn.execute("SELECT * FROM holdings WHERE id = ?", [holding_id]).fetchone()
+        if row is None:
+            return None
+        if updated == 0:
+            raise ValueError("Holding already sold")
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
