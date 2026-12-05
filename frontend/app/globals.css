@@ -8,8 +8,8 @@
   --border: #e5e5e7;
   --accent: #0071e3;
   --accent-foreground: #ffffff;
-  --positive: #00a550;
-  --negative: #ff3b30;
+  --positive: #ff3b30;
+  --negative: #00a550;
   --warning: #ff9500;
 }
 
@@ -36,8 +36,8 @@
     --muted-foreground: #a1a1a6;
     --border: #2c2c2e;
     --accent: #0a84ff;
-    --positive: #30d158;
-    --negative: #ff453a;
+    --positive: #ff453a;
+    --negative: #30d158;
     --warning: #ff9f0a;
   }
 }

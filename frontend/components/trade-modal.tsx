@@ -145,8 +145,8 @@ export function TradeModal({
             <div
               className={`rounded-xl p-3 text-center text-sm font-medium ${
                 realizedProfit >= 0
-                  ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
-                  : "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
+                  ? "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
+                  : "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
               }`}
             >
               预估实现盈亏：{realizedProfit >= 0 ? "+" : ""}¥
