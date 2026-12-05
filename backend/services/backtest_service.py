@@ -161,7 +161,8 @@ def simulate_buy_and_hold(
 def _max_drawdown(equity: pd.Series) -> float:
     if equity.empty:
         return 0.0
-    return float((equity / equity.cummax() - 1.0).min())
+    drawdown = float((equity / equity.cummax() - 1.0).min())
+    return drawdown if math.isfinite(drawdown) else 0.0
 
 
 def _annualized_volatility(equity: pd.Series) -> float | None:
@@ -224,12 +225,12 @@ def _conclusion(
 
 
 def _clean_nav(nav_frame: pd.DataFrame) -> tuple[pd.Series, int]:
-    """收敛为升序累计净值 Series；顺带统计被剔除的无效（缺失/非正）条数。"""
+    """提取有限且为正的升序累计净值 Series，并统计被剔除的无效条数。"""
     basis = total_return_series(nav_frame)  # 无累计净值列直接抛错，绝不回退单位净值
     dates = pd.to_datetime(nav_frame["净值日期"])
     series = pd.Series(basis.to_numpy(dtype=float), index=dates)
     series = series[~series.index.duplicated(keep="last")].sort_index()
-    valid = series[series > 0]
+    valid = series[(series > 0) & (series < math.inf)]
     dropped = int(len(series) - len(valid))
     return valid, dropped
 
@@ -261,7 +262,7 @@ def run_backtest(
     ]
     if dropped:
         disclosures.insert(
-            1, f"数据清洗：剔除 {dropped} 条无效净值记录（缺失或非正），未做任何插值或替代。"
+            1, f"数据清洗：剔除 {dropped} 条无效净值记录（非有限或非正），未做任何插值或替代。"
         )
 
     report: dict = {
