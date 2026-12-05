@@ -90,17 +90,12 @@ def _build_segments(context: dict) -> list[dict]:
         bond = structure.get("bond_pct", 0.0)
         if equity > 0 or bond > 0:
             if equity > 80:
-                segments.append(
-                    _seg("配置", f"权益类占比约 {equity:.0f}%，集中度较高，建议增加债券类配置以降低波动。")
-                )
+                allocation = f"权益类占比约 {equity:.0f}%，为主要持仓类型。"
             elif bond > 80:
-                segments.append(
-                    _seg("配置", f"固收类占比约 {bond:.0f}%，偏保守；若投资期限较长，可适度增加权益类配置。")
-                )
+                allocation = f"固收类占比约 {bond:.0f}%，为主要持仓类型。"
             else:
-                segments.append(
-                    _seg("配置", f"权益 {equity:.0f}% / 固收 {bond:.0f}%，配置较为均衡，建议坚持定投、定期再平衡。")
-                )
+                allocation = f"权益类占比约 {equity:.0f}%，固收类占比约 {bond:.0f}%。"
+            segments.append(_seg("配置", allocation + "以上为历史持仓结构描述，不构成投资建议。"))
 
         if structure.get("risk_level"):
             segments.append(

@@ -30,6 +30,7 @@ export function TradeModal({
   const [sellNav, setSellNav] = useState(
     holding.current_nav != null ? String(holding.current_nav) : ""
   );
+  const [useManualAmount, setUseManualAmount] = useState(false);
   const [sellAmount, setSellAmount] = useState("");
 
   // ── Edit form state ──
@@ -40,28 +41,39 @@ export function TradeModal({
   const [fee, setFee] = useState(String(holding.fee ?? 0));
   const [notes, setNotes] = useState(holding.notes ?? "");
 
-  // Auto-calc sell amount when sell NAV changes
-  const sellNavNum = parseFloat(sellNav) || 0;
+  // Auto-calc sell amount from shares × sell NAV (preview; backend is authoritative)
+  const sellNavNum = parseFloat(sellNav);
+  const sellNavValid = Number.isFinite(sellNavNum) && sellNavNum > 0;
   const sharesNum = holding.shares ?? 0;
+  const autoAmount =
+    sellNavValid && sharesNum > 0
+      ? Math.round(sharesNum * sellNavNum * 100) / 100
+      : 0;
 
-  // Preview P&L
+  // Preview P&L using effective amount
   const cost = holding.cost ?? 0;
-  const manualAmount = parseFloat(sellAmount) || 0;
-  const realizedProfit = manualAmount - cost;
+  const manualAmountNum = parseFloat(sellAmount);
+  const manualAmountValid = Number.isFinite(manualAmountNum) && manualAmountNum > 0;
+  const effectiveAmount = useManualAmount
+    ? manualAmountValid
+      ? manualAmountNum
+      : 0
+    : autoAmount;
+  const realizedProfit = effectiveAmount - cost;
   const realizedProfitPct = cost > 0 ? (realizedProfit / cost) * 100 : 0;
+  const canConfirmSell = Boolean(sellDate) && sellNavValid && effectiveAmount > 0;
 
-  const handleSellNavChange = (val: string) => {
-    setSellNav(val);
-    const nav = parseFloat(val);
-    if (!isNaN(nav) && nav > 0 && sharesNum > 0) {
-      setSellAmount(String(Math.round(nav * sharesNum * 100) / 100));
+  const handleToggleManualAmount = (checked: boolean) => {
+    setUseManualAmount(checked);
+    if (checked && !sellAmount && autoAmount > 0) {
+      setSellAmount(autoAmount.toFixed(2));
     }
   };
 
   const handleConfirmSell = () => {
     onConfirmSell(holding.id, {
       sell_date: sellDate,
-      sell_amount: manualAmount,
+      sell_amount: useManualAmount ? manualAmountNum : null,
       sell_nav: sellNavNum,
     });
   };
@@ -123,7 +135,7 @@ export function TradeModal({
               type="number"
               step="0.0001"
               value={sellNav}
-              onChange={(e) => handleSellNavChange(e.target.value)}
+              onChange={(e) => setSellNav(e.target.value)}
               placeholder="自动填入当前净值"
               className="mt-1 h-10 rounded-xl"
             />
@@ -131,17 +143,33 @@ export function TradeModal({
           <div>
             <label className="text-xs text-muted-foreground">卖出金额</label>
             <Input
-              type="number"
-              step="0.01"
-              value={sellAmount}
-              onChange={(e) => setSellAmount(e.target.value)}
-              placeholder={`自动计算: ${sharesNum} 份 × ${sellNavNum} 净值`}
+              readOnly
+              value={autoAmount > 0 ? autoAmount.toFixed(2) : ""}
+              placeholder="份额 × 卖出净值，自动计算"
               className="mt-1 h-10 rounded-xl"
             />
+            <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={useManualAmount}
+                onChange={(e) => handleToggleManualAmount(e.target.checked)}
+              />
+              按实际到账额登记
+            </label>
+            {useManualAmount && (
+              <Input
+                type="number"
+                step="0.01"
+                value={sellAmount}
+                onChange={(e) => setSellAmount(e.target.value)}
+                placeholder="填写实际到账金额"
+                className="mt-2 h-10 rounded-xl"
+              />
+            )}
           </div>
 
           {/* P&L preview */}
-          {manualAmount > 0 && cost > 0 && (
+          {effectiveAmount > 0 && cost > 0 && (
             <div
               className={`rounded-xl p-3 text-center text-sm font-medium ${
                 realizedProfit >= 0
@@ -171,7 +199,7 @@ export function TradeModal({
           </Button>
           <Button
             onClick={handleConfirmSell}
-            disabled={!sellDate || !sellNav || !sellAmount}
+            disabled={!canConfirmSell}
             className="flex-1 h-10 rounded-xl bg-red-600 text-white hover:bg-red-700"
           >
             确认卖出

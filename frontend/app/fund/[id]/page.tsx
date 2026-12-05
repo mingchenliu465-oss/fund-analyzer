@@ -41,6 +41,7 @@ import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
 import {
+  ApiError,
   HoldStructure,
   NavPeriod,
   formatCurrency,
@@ -87,6 +88,7 @@ export default function FundDetailPage() {
   const [period, setPeriod] = useState<NavPeriod>("日K");
   const [chartRange, setChartRange] = useState<ChartRange>("1Y");
   const [query, setQuery] = useState("");
+  const [sectorLegendPortal, setSectorLegendPortal] = useState<HTMLDivElement | null>(null);
   // Deep analysis uses several slower endpoints. Keep it opt-in so the core
   // fund page becomes useful as soon as the detail request is ready.
   const [analysisEnabled, setAnalysisEnabled] = useState(false);
@@ -100,7 +102,7 @@ export default function FundDetailPage() {
   const {
     data: fund,
     isLoading: fundLoading,
-    isError: fundError,
+    error: fundError,
   } = useQuery({
     queryKey: ["fundDetail", code],
     queryFn: () => getFundDetail(code),
@@ -217,11 +219,16 @@ export default function FundDetailPage() {
   }
 
   if (!fund && (fundError || fund === null)) {
+    const notFound = fundError instanceof ApiError && fundError.status === 404;
     return (
       <div className="mx-auto max-w-7xl px-4 py-20 text-center sm:px-6">
         <AlertTriangle className="mx-auto h-12 w-12 text-warning" />
-        <h1 className="mt-4 text-2xl font-semibold">未找到基金 {code}</h1>
-        <p className="mt-2 text-muted-foreground">请检查基金代码是否正确，或返回首页搜索。</p>
+        <h1 className="mt-4 text-2xl font-semibold">
+          {notFound ? `未找到基金 ${code}` : "基金数据暂时不可用"}
+        </h1>
+        <p className="mt-2 text-muted-foreground">
+          {notFound ? "请检查基金代码是否正确，或返回首页搜索。" : "请稍后重试。"}
+        </p>
         <Link href="/" className="mt-6 inline-block">
           <Button className="h-12 rounded-2xl bg-foreground px-6 text-background hover:bg-foreground/90">
             <ArrowLeft className="mr-2 h-4 w-4" /> 返回首页
@@ -679,8 +686,8 @@ export default function FundDetailPage() {
             <h3 className="text-base font-semibold tracking-tight">行业分布</h3>
             <p className="text-xs text-muted-foreground">按行业/资产类别划分的持仓占比</p>
           </div>
-          <div className="h-[240px]">
-            <ResponsiveContainer width="100%" height="100%">
+          <div>
+            <ResponsiveContainer width="100%" height={204}>
               <PieChart>
                 <Pie
                   data={fund.sectors}
@@ -706,15 +713,20 @@ export default function FundDetailPage() {
                   itemStyle={{ color: "var(--foreground)", fontSize: 13 }}
                   formatter={(value, name) => [`${value}%`, name]}
                 />
-                <Legend
-                  verticalAlign="bottom"
-                  iconType="circle"
-                  formatter={(value: string) => (
-                    <span className="text-xs text-muted-foreground">{value}</span>
-                  )}
-                />
+                {sectorLegendPortal && (
+                  <Legend
+                    portal={sectorLegendPortal}
+                    iconType="circle"
+                    labelStyle={{ overflowWrap: "anywhere" }}
+                    formatter={(value: string) => (
+                      <span className="text-xs text-muted-foreground">{value}</span>
+                    )}
+                  />
+                )}
               </PieChart>
             </ResponsiveContainer>
+            {/* Let the legend's wrapped rows take up space below the plot. */}
+            <div ref={setSectorLegendPortal} />
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2">
             {fund.sectors.map((item, index) => (

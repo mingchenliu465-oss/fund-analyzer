@@ -33,6 +33,7 @@ def init_db() -> None:
             is_sold INTEGER DEFAULT 0,
             sell_date TEXT,
             sell_amount REAL,
+            sell_amount_auto REAL,
             sell_nav REAL,
             created_at TEXT DEFAULT (datetime('now','localtime'))
         );
@@ -47,6 +48,12 @@ def init_db() -> None:
             created_at  TEXT DEFAULT (datetime('now','localtime'))
         );
     """)
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(holdings)").fetchall()
+    }
+    if "sell_amount_auto" not in columns:
+        conn.execute("ALTER TABLE holdings ADD COLUMN sell_amount_auto REAL")
     conn.commit()
     conn.close()
 

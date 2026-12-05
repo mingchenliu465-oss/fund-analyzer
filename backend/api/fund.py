@@ -83,6 +83,8 @@ def recently_watched():
 def get_fund(code: str):
     try:
         return fund_service.get_by_code(code)
+    except fund_service.FundListUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
