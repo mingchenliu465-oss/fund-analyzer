@@ -86,6 +86,7 @@ export default function FundDetailPage() {
   const [period, setPeriod] = useState<NavPeriod>("日K");
   const [chartRange, setChartRange] = useState<ChartRange>("1Y");
   const [query, setQuery] = useState("");
+  const [sectorLegendPortal, setSectorLegendPortal] = useState<HTMLDivElement | null>(null);
   // Deep analysis uses several slower endpoints. Keep it opt-in so the core
   // fund page becomes useful as soon as the detail request is ready.
   const [analysisEnabled, setAnalysisEnabled] = useState(false);
@@ -643,8 +644,8 @@ export default function FundDetailPage() {
             <h3 className="text-base font-semibold tracking-tight">行业分布</h3>
             <p className="text-xs text-muted-foreground">按行业/资产类别划分的持仓占比</p>
           </div>
-          <div className="h-[240px]">
-            <ResponsiveContainer width="100%" height="100%">
+          <div>
+            <ResponsiveContainer width="100%" height={204}>
               <PieChart>
                 <Pie
                   data={fund.sectors}
@@ -670,16 +671,20 @@ export default function FundDetailPage() {
                   itemStyle={{ color: "var(--foreground)", fontSize: 13 }}
                   formatter={(value, name) => [`${value}%`, name]}
                 />
-                <Legend
-                  verticalAlign="bottom"
-                  height={36}
-                  iconType="circle"
-                  formatter={(value: string) => (
-                    <span className="text-xs text-muted-foreground">{value}</span>
-                  )}
-                />
+                {sectorLegendPortal && (
+                  <Legend
+                    portal={sectorLegendPortal}
+                    iconType="circle"
+                    labelStyle={{ overflowWrap: "anywhere" }}
+                    formatter={(value: string) => (
+                      <span className="text-xs text-muted-foreground">{value}</span>
+                    )}
+                  />
+                )}
               </PieChart>
             </ResponsiveContainer>
+            {/* Let the legend's wrapped rows take up space below the plot. */}
+            <div ref={setSectorLegendPortal} />
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2">
             {fund.sectors.map((item, index) => (
