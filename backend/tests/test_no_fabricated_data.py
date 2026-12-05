@@ -59,7 +59,7 @@ def test_load_fund_list_returns_empty_when_source_fails(tmp_path):
 
 def test_get_by_code_does_not_invent_unknown_fund():
     """基金不在真实列表中时必须报错，不得编造名称/类型/净值。"""
-    with patch.object(fund_service, "_load_fund_list", return_value=[]):
+    with patch.object(fund_service, "_load_fund_list", return_value=[stub_fund()]):
         with pytest.raises(ValueError):
             fund_service.get_by_code("999999")
 

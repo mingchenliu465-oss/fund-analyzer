@@ -28,6 +28,10 @@ from models.fund import FundDetail, FundMetrics, FundReturns, FundSummary, Secto
 logger = logging.getLogger(__name__)
 
 
+class FundListUnavailableError(RuntimeError):
+    """基金列表不可用，无法判断基金是否存在。"""
+
+
 def _optional_float(value: Any) -> float | None:
     """Convert a source value without turning missing data into zero."""
     if value is None or pd.isna(value):
@@ -1394,8 +1398,10 @@ def get_by_code(code: str) -> FundDetail:
     upper = code.strip().upper()
 
     # 1. 从基金列表获取基金名称和类型。
-    #    基金列表是"该基金是否存在"的唯一真源；不在列表中即视为未知基金。
+    #    只有拿到非空列表后，才能判断代码是否存在。
     funds = _load_fund_list()
+    if not funds:
+        raise FundListUnavailableError("基金数据暂时不可用，请稍后重试")
     summary = next((f for f in funds if f.code == upper), None)
 
     if summary is None:

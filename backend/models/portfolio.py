@@ -3,7 +3,20 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _validate_trade_date(value: str, label: str) -> str:
+    format_error = f"{label}必须为有效的 yyyy-mm-dd 日期"
+    try:
+        trade_date = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(format_error) from exc
+    if trade_date.isoformat() != value:
+        raise ValueError(format_error)
+    if trade_date > date.today():
+        raise ValueError(f"{label}不能晚于今天")
+    return value
 
 
 class HoldingCreate(BaseModel):
@@ -18,12 +31,26 @@ class HoldingCreate(BaseModel):
     fee: float = Field(default=0, ge=0)
     notes: str = ""
 
+    @field_validator("buy_date")
+    @classmethod
+    def validate_buy_date(cls, value: str) -> str:
+        return _validate_trade_date(value, "买入日期")
+
 
 class SellRequest(BaseModel):
     """卖出请求。"""
     sell_date: str
-    sell_amount: float = Field(gt=0, description="卖出金额，必须大于 0")
+    sell_amount: float | None = Field(
+        default=None,
+        gt=0,
+        description="卖出金额，不传或为 null 时由后端按份额×卖出净值自动计算，传值时必须大于 0",
+    )
     sell_nav: float = Field(gt=0, description="卖出净值，必须大于 0")
+
+    @field_validator("sell_date")
+    @classmethod
+    def validate_sell_date(cls, value: str) -> str:
+        return _validate_trade_date(value, "卖出日期")
 
 
 class DripCreate(BaseModel):
@@ -81,6 +108,8 @@ class HoldingItem(BaseModel):
     is_sold: bool
     sell_date: str | None = None
     sell_amount: float | None = None
+    sell_amount_auto: float | None = None
+    sell_amount_adjusted: bool = False
     sell_nav: float | None = None
     # 实时计算字段
     current_nav: float | None = None

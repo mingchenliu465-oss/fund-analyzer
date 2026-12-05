@@ -13,7 +13,9 @@ import logging
 import math
 import statistics
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from database import get_connection
@@ -25,6 +27,36 @@ logger = logging.getLogger(__name__)
 
 def _row_to_dict(row: Any) -> dict:
     return dict(row) if row else {}
+
+
+def _calc_auto_sell_amount(shares: float, sell_nav: float) -> float:
+    """按 份额 × 卖出净值 计算自动卖出金额，精确到分（ROUND_HALF_UP）。"""
+    raw = Decimal(str(shares)) * Decimal(str(sell_nav))
+    return float(raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _sell_fields(row: dict) -> dict[str, Any]:
+    """从数据库行提取卖出相关字段与手动改额留痕标记。"""
+    is_sold = bool(row.get("is_sold", 0))
+    sell_amount = float(row["sell_amount"]) if row.get("sell_amount") is not None else None
+    sell_amount_auto = (
+        float(row["sell_amount_auto"]) if row.get("sell_amount_auto") is not None else None
+    )
+    sell_nav = float(row["sell_nav"]) if row.get("sell_nav") is not None else None
+    sell_amount_adjusted = bool(
+        is_sold
+        and sell_amount_auto is not None
+        and sell_amount is not None
+        and sell_amount != sell_amount_auto
+    )
+    return {
+        "is_sold": is_sold,
+        "sell_date": row.get("sell_date"),
+        "sell_amount": sell_amount,
+        "sell_amount_auto": sell_amount_auto,
+        "sell_amount_adjusted": sell_amount_adjusted,
+        "sell_nav": sell_nav,
+    }
 
 
 def _looks_mojibake(s: str) -> bool:
@@ -217,10 +249,7 @@ def _enrich_holding_from_map(row: dict, nav_map: dict[str, float]) -> HoldingIte
         shares=shares,
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
-        is_sold=bool(row.get("is_sold", 0)),
-        sell_date=row.get("sell_date"),
-        sell_amount=float(row["sell_amount"]) if row.get("sell_amount") else None,
-        sell_nav=float(row["sell_nav"]) if row.get("sell_nav") else None,
+        **_sell_fields(row),
         current_nav=current_nav,
         current_value=current_value,
         cost=cost,
@@ -251,10 +280,7 @@ def _holding_no_nav(row: dict) -> HoldingItem:
         shares=shares,
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
-        is_sold=bool(row.get("is_sold", 0)),
-        sell_date=row.get("sell_date"),
-        sell_amount=float(row["sell_amount"]) if row.get("sell_amount") else None,
-        sell_nav=float(row["sell_nav"]) if row.get("sell_nav") else None,
+        **_sell_fields(row),
         current_nav=None,
         current_value=None,
         cost=cost,
@@ -311,10 +337,7 @@ def _enrich_holding(row: dict) -> HoldingItem:
         shares=shares,
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
-        is_sold=bool(row.get("is_sold", 0)),
-        sell_date=row.get("sell_date"),
-        sell_amount=float(row["sell_amount"]) if row.get("sell_amount") else None,
-        sell_nav=float(row["sell_nav"]) if row.get("sell_nav") else None,
+        **_sell_fields(row),
         current_nav=current_nav,
         current_value=current_value,
         cost=cost,
@@ -345,17 +368,31 @@ def add_holding(data: HoldingCreate) -> HoldingItem:
 
 
 def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
-    conn = get_connection()
-    conn.execute(
-        """UPDATE holdings SET is_sold = 1, sell_date = ?, sell_amount = ?, sell_nav = ?
-           WHERE id = ?""",
-        [data.sell_date, data.sell_amount, data.sell_nav, holding_id],
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM holdings WHERE id = ?", [holding_id]).fetchone()
-    conn.close()
-    if not row:
-        return None
+    with closing(get_connection()) as conn, conn:
+        existing = conn.execute(
+            "SELECT * FROM holdings WHERE id = ?", [holding_id]
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["is_sold"]:
+            raise ValueError("Holding already sold")
+
+        auto_amount = _calc_auto_sell_amount(float(existing["shares"]), data.sell_nav)
+        sell_amount = (
+            float(data.sell_amount) if data.sell_amount is not None else auto_amount
+        )
+
+        updated = conn.execute(
+            """UPDATE holdings
+               SET is_sold = 1, sell_date = ?, sell_amount = ?, sell_amount_auto = ?, sell_nav = ?
+               WHERE id = ? AND COALESCE(is_sold, 0) = 0""",
+            [data.sell_date, sell_amount, auto_amount, data.sell_nav, holding_id],
+        ).rowcount
+        row = conn.execute("SELECT * FROM holdings WHERE id = ?", [holding_id]).fetchone()
+        if row is None:
+            return None
+        if updated == 0:
+            raise ValueError("Holding already sold")
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
@@ -470,10 +507,7 @@ def _enrich_holding_from_map_r(
         shares=shares,
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
-        is_sold=bool(row.get("is_sold", 0)),
-        sell_date=row.get("sell_date"),
-        sell_amount=float(row["sell_amount"]) if row.get("sell_amount") else None,
-        sell_nav=float(row["sell_nav"]) if row.get("sell_nav") else None,
+        **_sell_fields(row),
         current_nav=current_nav,
         current_value=current_value,
         cost=cost,
@@ -878,6 +912,11 @@ def attribution() -> dict:
 # 自动定投（定投计划 → 自动生成日期/取净值/算份额 → 批量入库）
 # ---------------------------------------------------------------------------
 
+# 基金通常每个交易日公布净值。14 个自然日覆盖周末和春节等长假，
+# 并留出余量（如 2026 年春节连同前一周六连续休市 10 天）。
+_DRIP_MAX_NAV_AGE_DAYS = 14
+
+
 def _generate_drip_dates(start_date: str, end_date: str, frequency: str, schedule_day: int) -> list[str]:
     """生成定投日期序列（yyyy-mm-dd 升序）。
 
@@ -929,8 +968,8 @@ def _generate_drip_dates(start_date: str, end_date: str, frequency: str, schedul
     return dates
 
 
-def _lookup_nav_on(df, target_iso: str) -> float | None:
-    """在净值历史 DataFrame 中，找 定投日或之前最近一个交易日的单位净值。
+def _lookup_nav_on(df, target_iso: str) -> tuple[float, date] | None:
+    """找定投日或之前最近一个交易日的单位净值及净值日期。
 
     df 需含"净值日期"(datetime) 与"单位净值"列，且已按日期升序。
     """
@@ -942,7 +981,8 @@ def _lookup_nav_on(df, target_iso: str) -> float | None:
     mask = df["净值日期"] <= target
     if not mask.any():
         return None
-    return float(df.loc[mask, "单位净值"].iloc[-1])
+    row = df.loc[mask].iloc[-1]
+    return float(row["单位净值"]), row["净值日期"].date()
 
 
 def auto_drip(data: DripCreate) -> dict:
@@ -979,9 +1019,14 @@ def auto_drip(data: DripCreate) -> dict:
     skipped: list[dict] = []
     try:
         for d in dates:
-            nav = _lookup_nav_on(nav_df, d) if nav_df is not None else None
-            if nav is None or nav <= 0:
+            quote = _lookup_nav_on(nav_df, d)
+            if quote is None or quote[0] <= 0:
                 skipped.append({"date": d, "reason": f"定投日 {d} 无可用净值（可能是非交易日或数据缺失）"})
+                continue
+            nav, nav_date = quote
+            nav_age = (date.fromisoformat(d) - nav_date).days
+            if nav_age > _DRIP_MAX_NAV_AGE_DAYS:
+                skipped.append({"date": d, "reason": f"最近净值日期为 {nav_date}，距定投日 {nav_age} 天，净值已过期"})
                 continue
             shares = round(data.amount / nav, 2)
             notes = data.notes or f"自动定投 {d}"
