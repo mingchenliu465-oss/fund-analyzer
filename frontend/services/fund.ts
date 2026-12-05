@@ -383,6 +383,12 @@ const FAST_READ_TIMEOUT_MS = 2500;
 const DETAIL_TIMEOUT_MS = 8000;
 const MARKET_TIMEOUT_MS = 20000;
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+  }
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const url = `${API_BASE}${path}`;
   const controller = new AbortController();
@@ -395,7 +401,7 @@ async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = DEFAUL
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`API ${path} returned ${res.status}: ${text}`);
+      throw new ApiError(`API ${path} returned ${res.status}: ${text}`, res.status);
     }
     if (res.status === 204) return undefined as T;
     return res.json() as Promise<T>;

@@ -41,6 +41,7 @@ import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
 import {
+  ApiError,
   HoldStructure,
   NavPeriod,
   formatCurrency,
@@ -101,7 +102,7 @@ export default function FundDetailPage() {
   const {
     data: fund,
     isLoading: fundLoading,
-    isError: fundError,
+    error: fundError,
   } = useQuery({
     queryKey: ["fundDetail", code],
     queryFn: () => getFundDetail(code),
@@ -218,11 +219,16 @@ export default function FundDetailPage() {
   }
 
   if (!fund && (fundError || fund === null)) {
+    const notFound = fundError instanceof ApiError && fundError.status === 404;
     return (
       <div className="mx-auto max-w-7xl px-4 py-20 text-center sm:px-6">
         <AlertTriangle className="mx-auto h-12 w-12 text-warning" />
-        <h1 className="mt-4 text-2xl font-semibold">未找到基金 {code}</h1>
-        <p className="mt-2 text-muted-foreground">请检查基金代码是否正确，或返回首页搜索。</p>
+        <h1 className="mt-4 text-2xl font-semibold">
+          {notFound ? `未找到基金 ${code}` : "基金数据暂时不可用"}
+        </h1>
+        <p className="mt-2 text-muted-foreground">
+          {notFound ? "请检查基金代码是否正确，或返回首页搜索。" : "请稍后重试。"}
+        </p>
         <Link href="/" className="mt-6 inline-block">
           <Button className="h-12 rounded-2xl bg-foreground px-6 text-background hover:bg-foreground/90">
             <ArrowLeft className="mr-2 h-4 w-4" /> 返回首页
