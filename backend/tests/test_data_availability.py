@@ -2,12 +2,12 @@
 
 已修复的两个 bug：
 
-  1. `_fetch_real_holdings` / `_fetch_real_sectors` 的**异常路径**把空结果按
-     `_HOLDINGS_CACHE_TTL`（24 小时）缓存。一次网络抖动就会让这只基金的重仓/
-     行业整整一天都是空的，而数据其实拿得到。
-     现在异常路径用 `_HOLDINGS_FAILURE_TTL`（5 分钟）。
-     注意：空结果本身也可能是合法稳态（例如股票持仓为空的债基），所以
-     **只有异常路径**改短，正常取到空值的分支仍按 24 小时缓存。
+  1. `_fetch_real_holdings` / `_fetch_real_sectors` 的**异常路径**曾把空结果
+     写进缓存：先是按 24 小时（一次抖动空一整天），后改短 TTL 仍会把空当
+     成功顶一段时间。现行规格（2026-12-06 用户批准）：异常路径**不写空
+     缓存**，有上次成功快照（last-good）就返回快照，没有才返回 None，
+     下次请求直接重试抓取。注意：上游正常返回空值（例如股票持仓为空的
+     债基）是合法稳态，仍按 24 小时缓存，与异常路径分开。
 
   2. `analysis_service.hold_structure()` 在列名没匹配全时只打一条 warning，
      然后继续用 `col_map.get(k, "")` 取值 + `float(... or 0)` 回退 0，
@@ -29,31 +29,27 @@ from services import analysis_service, fund_service
 # ---------------------------------------------------------------------------
 
 
-def test_holdings_failure_is_cached_briefly_not_for_a_day():
+def test_holdings_failure_is_not_cached_and_returns_none():
+    """异常路径不许把空写进缓存：否则一次抖动会把「没抓到」冒充成「没持仓」。
+
+    现行规格：无 last-good 快照时返回 None 且缓存里不留条目，
+    下一次请求必须直接重试抓取，而不是先吃一段空缓存。
+    """
     with patch.dict(fund_service._CACHE, {}, clear=True), patch.object(
         fund_service.ak, "fund_portfolio_hold_em", side_effect=RuntimeError("offline")
     ):
         assert fund_service._fetch_real_holdings("000001") is None
-        _, expiry = fund_service._CACHE["holdings:000001"]
-
-    remaining = expiry - time.time()
-    assert remaining <= fund_service._HOLDINGS_FAILURE_TTL + 5
-    assert remaining < fund_service._HOLDINGS_CACHE_TTL / 10, (
-        "抓取失败不得按 24 小时缓存：一次抖动会让该基金重仓空一整天"
-    )
+        assert "holdings:000001" not in fund_service._CACHE
 
 
-def test_sectors_failure_is_cached_briefly_not_for_a_day():
+def test_sectors_failure_is_not_cached_and_returns_none():
+    """同持仓：行业抓取异常时不写空缓存、无快照返回 None。"""
     with patch.dict(fund_service._CACHE, {}, clear=True), patch.object(
         fund_service.ak, "fund_portfolio_industry_allocation_em",
         side_effect=RuntimeError("offline"),
     ):
         assert fund_service._fetch_real_sectors("000001") is None
-        _, expiry = fund_service._CACHE["sectors:000001"]
-
-    remaining = expiry - time.time()
-    assert remaining <= fund_service._HOLDINGS_FAILURE_TTL + 5
-    assert remaining < fund_service._HOLDINGS_CACHE_TTL / 10
+        assert "sectors:000001" not in fund_service._CACHE
 
 
 def test_successful_holdings_keep_the_long_ttl():
