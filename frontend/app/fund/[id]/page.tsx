@@ -81,9 +81,6 @@ export default function FundDetailPage() {
   const [period, setPeriod] = useState<NavPeriod>("日K");
   const [chartRange, setChartRange] = useState<ChartRange>("1Y");
   const [query, setQuery] = useState("");
-  // Deep analysis uses several slower endpoints. Keep it opt-in so the core
-  // fund page becomes useful as soon as the detail request is ready.
-  const [analysisEnabled, setAnalysisEnabled] = useState(false);
   const { suggestions: fundSuggestions } = useFundSearch(query, 6);
   const suggestions = fundSuggestions.map(({ code: suggestionCode, name }) => ({
     code: suggestionCode,
@@ -151,47 +148,67 @@ export default function FundDetailPage() {
   const chartFetching = exchangeTraded ? klineFetching : navFetching;
   const chartError = exchangeTraded ? klineError : navError;
 
-  // ── React Query: 回撤数据（按 code + period 缓存）──
-  const { data: drawdownData = [] } = useQuery({
+  // ── React Query: 回撤数据（按 code + period 缓存，进入页面自动加载）──
+  const {
+    data: drawdownData = [],
+    isLoading: drawdownLoading,
+    isError: drawdownError,
+  } = useQuery({
     queryKey: ["drawdown", code, period],
     queryFn: () => getFundDrawdownHistory(code, period),
-    enabled: analysisEnabled && !!code,
+    enabled: !!code,
     staleTime: 5 * 60 * 1000,
     retry: 0,
     placeholderData: keepPreviousData,
   });
 
-  const { data: statisticsAudit = null } = useQuery({
+  const {
+    data: statisticsAudit = null,
+    isLoading: statisticsAuditLoading,
+    isError: statisticsAuditError,
+  } = useQuery({
     queryKey: ["statisticsAudit", code, period],
     queryFn: () => getFundStatisticsAudit(code, period),
-    enabled: analysisEnabled && !!code,
+    enabled: !!code,
     staleTime: 5 * 60 * 1000,
     retry: 0,
   });
 
   // ── React Query: 同类对比 ──
-  const { data: peers = [] } = useQuery({
+  const {
+    data: peers = [],
+    isLoading: peersLoading,
+    isError: peersError,
+  } = useQuery({
     queryKey: ["peers", code],
     queryFn: () => getPeerComparison(code),
-    enabled: analysisEnabled && !!code,
+    enabled: !!code,
     staleTime: 30 * 60 * 1000,
     retry: 0,
   });
 
   // ── React Query: 收益排名 ──
-  const { data: ranking = null } = useQuery({
+  const {
+    data: ranking = null,
+    isLoading: rankingLoading,
+    isError: rankingError,
+  } = useQuery({
     queryKey: ["ranking", code],
     queryFn: () => getReturnRanking(code),
-    enabled: analysisEnabled && !!code,
+    enabled: !!code,
     staleTime: 30 * 60 * 1000,
     retry: 0,
   });
 
   // ── React Query: 持有人结构 ──
-  const { data: holdStructure = null } = useQuery<HoldStructure | null>({
+  const {
+    data: holdStructure = null,
+    isLoading: holdStructureLoading,
+    isError: holdStructureError,
+  } = useQuery<HoldStructure | null>({
     queryKey: ["holdStructure"],
     queryFn: getHoldStructure,
-    enabled: analysisEnabled && !!code,
+    enabled: !!code,
     staleTime: 2 * 60 * 60 * 1000, // 2 小时（季报数据）
     retry: 0,
   });
@@ -404,15 +421,21 @@ export default function FundDetailPage() {
           }
         />
       </dl>
-      {ranking && ranking.rank > 0 && (
-        <p className="mt-4 text-sm text-muted-foreground">
-          近一年收益在同类中排第{" "}
-          <span className="font-semibold tabular-nums text-foreground">{ranking.rank}</span>
-          {" / "}
-          <span className="tabular-nums">{ranking.total}</span> 名
-          {ranking.percentile != null && <>，位于前 {ranking.percentile}%</>}。
-        </p>
-      )}
+      {ranking ? (
+        ranking.rank > 0 && (
+          <p className="mt-4 text-sm text-muted-foreground">
+            近一年收益在同类中排第{" "}
+            <span className="font-semibold tabular-nums text-foreground">{ranking.rank}</span>
+            {" / "}
+            <span className="tabular-nums">{ranking.total}</span> 名
+            {ranking.percentile != null && <>，位于前 {ranking.percentile}%</>}。
+          </p>
+        )
+      ) : rankingLoading ? (
+        <p className="mt-4 text-sm text-muted-foreground">加载中…</p>
+      ) : rankingError ? (
+        <p className="mt-4 text-sm text-muted-foreground">数据暂时不可用，请重新加载。</p>
+      ) : null}
 
       {/* 走势图 */}
       <section className="mt-12">
@@ -501,32 +524,20 @@ export default function FundDetailPage() {
           <h2 className="border-b border-border pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
             历史最大回撤
           </h2>
-          {analysisEnabled ? (
-            <>
-              <p className="mt-2 text-xs text-muted-foreground">基于选定周期计算的滚动回撤</p>
-              <div className="mt-2 h-[260px]">
-                {drawdownData.length > 0 ? (
-                  <DrawdownChart data={drawdownData} />
-                ) : (
-                  <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                    暂无数据
-                  </div>
-                )}
+          <p className="mt-2 text-xs text-muted-foreground">基于选定周期计算的滚动回撤</p>
+          <div className="mt-2 h-[260px]">
+            {drawdownData.length > 0 ? (
+              <DrawdownChart data={drawdownData} />
+            ) : (
+              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                {drawdownLoading
+                  ? "加载中…"
+                  : drawdownError
+                    ? "数据暂时不可用，请重新加载。"
+                    : "暂无数据"}
               </div>
-            </>
-          ) : (
-            <div className="pt-4">
-              <p className="max-w-sm text-sm leading-relaxed text-muted-foreground">
-                回撤曲线、同类对比和持有人结构需要额外读取数据。核心行情已经加载，点击后再加载这些分析。
-              </p>
-              <Button
-                onClick={() => setAnalysisEnabled(true)}
-                className="mt-5 rounded-md bg-foreground text-background hover:bg-foreground/90"
-              >
-                加载深度分析
-              </Button>
-            </div>
-          )}
+            )}
+          </div>
         </section>
 
         <section>
@@ -537,42 +548,48 @@ export default function FundDetailPage() {
           <div className="mt-3">
             <RiskIndicatorTable metrics={fund.metrics} />
           </div>
-          {analysisEnabled && statisticsAudit && (
-            <div className="mt-5 border-t border-border pt-4">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold">数据质量与统计区间</h3>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    基于累计净值；极端收益只提示复核，不会修改历史数据。
+          <div className="mt-5 border-t border-border pt-4">
+            {statisticsAudit ? (
+              <>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold">数据质量与统计区间</h3>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      基于累计净值；极端收益只提示复核，不会修改历史数据。
+                    </p>
+                  </div>
+                  <Badge variant={statisticsAudit.status === "review" ? "warning" : statisticsAudit.status === "available" ? "positive" : "outline"}>
+                    {statisticsAudit.status === "review" ? "需要复核" : statisticsAudit.status === "available" ? "数据可用" : "数据不足"}
+                  </Badge>
+                </div>
+                <div className="mt-3 grid grid-cols-3 gap-px border border-border bg-border text-xs">
+                  <div className="bg-background p-2.5">
+                    <span className="block text-muted-foreground">净值观测</span>
+                    <strong className="mt-1 block tabular-nums">{statisticsAudit.observations}</strong>
+                  </div>
+                  <div className="bg-background p-2.5">
+                    <span className="block text-muted-foreground">极端日收益</span>
+                    <strong className="mt-1 block tabular-nums">{statisticsAudit.outliers.length}</strong>
+                  </div>
+                  <div className="bg-background p-2.5">
+                    <span className="block text-muted-foreground">重复日期</span>
+                    <strong className="mt-1 block tabular-nums">{statisticsAudit.duplicateDates}</strong>
+                  </div>
+                </div>
+                {statisticsAudit.volatilityCi ? (
+                  <p className="mt-3 text-xs text-muted-foreground">
+                    年化波动率 95% 区间：{formatPercent(statisticsAudit.volatilityCi.lower)} ～ {formatPercent(statisticsAudit.volatilityCi.upper)}
                   </p>
-                </div>
-                <Badge variant={statisticsAudit.status === "review" ? "warning" : statisticsAudit.status === "available" ? "positive" : "outline"}>
-                  {statisticsAudit.status === "review" ? "需要复核" : statisticsAudit.status === "available" ? "数据可用" : "数据不足"}
-                </Badge>
-              </div>
-              <div className="mt-3 grid grid-cols-3 gap-px border border-border bg-border text-xs">
-                <div className="bg-background p-2.5">
-                  <span className="block text-muted-foreground">净值观测</span>
-                  <strong className="mt-1 block tabular-nums">{statisticsAudit.observations}</strong>
-                </div>
-                <div className="bg-background p-2.5">
-                  <span className="block text-muted-foreground">极端日收益</span>
-                  <strong className="mt-1 block tabular-nums">{statisticsAudit.outliers.length}</strong>
-                </div>
-                <div className="bg-background p-2.5">
-                  <span className="block text-muted-foreground">重复日期</span>
-                  <strong className="mt-1 block tabular-nums">{statisticsAudit.duplicateDates}</strong>
-                </div>
-              </div>
-              {statisticsAudit.volatilityCi ? (
-                <p className="mt-3 text-xs text-muted-foreground">
-                  年化波动率 95% 区间：{formatPercent(statisticsAudit.volatilityCi.lower)} ～ {formatPercent(statisticsAudit.volatilityCi.upper)}
-                </p>
-              ) : (
-                <p className="mt-3 text-xs text-muted-foreground">有效日收益不足，暂无法估计波动率区间。</p>
-              )}
-            </div>
-          )}
+                ) : (
+                  <p className="mt-3 text-xs text-muted-foreground">有效日收益不足，暂无法估计波动率区间。</p>
+                )}
+              </>
+            ) : statisticsAuditLoading ? (
+              <p className="text-sm text-muted-foreground">加载中…</p>
+            ) : statisticsAuditError ? (
+              <p className="text-sm text-muted-foreground">数据暂时不可用，请重新加载。</p>
+            ) : null}
+          </div>
         </section>
       </div>
 
@@ -629,100 +646,116 @@ export default function FundDetailPage() {
       </div>
 
       {/* Peer comparison */}
-      {analysisEnabled && (
-        <section className="mt-12">
-          <h2 className="border-b border-border pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
-            同类基金对比
-          </h2>
-          <p className="mt-2 text-xs text-muted-foreground">与相同类型基金的近一年收益、风险指标对比</p>
-          <div className="mt-3">
+      <section className="mt-12">
+        <h2 className="border-b border-border pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
+          同类基金对比
+        </h2>
+        <p className="mt-2 text-xs text-muted-foreground">与相同类型基金的近一年收益、风险指标对比</p>
+        <div className="mt-3">
+          {peersLoading ? (
+            <div className="flex h-[260px] items-center justify-center text-sm text-muted-foreground">
+              加载中…
+            </div>
+          ) : peersError ? (
+            <div className="flex h-[260px] items-center justify-center text-sm text-muted-foreground">
+              数据暂时不可用，请重新加载。
+            </div>
+          ) : (
             <PeerComparison data={peers} targetCode={fund.code} />
-          </div>
-        </section>
-      )}
+          )}
+        </div>
+      </section>
 
       {/* Hold Structure (全市场机构/个人持仓趋势) */}
-      {holdStructure && holdStructure.points.length > 0 && (
+      {(holdStructureLoading || holdStructureError || (holdStructure && holdStructure.points.length > 0)) && (
         <section className="mt-12">
           <h2 className="flex items-center gap-2 border-b border-border pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
             <Users className="h-4 w-4 text-muted-foreground" />
             持有人结构
           </h2>
-          <p className="mt-2 text-xs text-muted-foreground">{holdStructure.note}</p>
-          <div className="mt-3 h-[240px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={holdStructure.points.map((p) => ({
-                  date: p.date.slice(0, 7),
-                  "机构持有": p.institutionPct,
-                  "个人持有": p.individualPct,
-                  "内部持有": p.internalPct,
-                }))}
-                margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-                <XAxis
-                  dataKey="date"
-                  axisLine={false}
-                  tickLine={false}
-                  tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
-                  dy={8}
-                />
-                <YAxis
-                  axisLine={false}
-                  tickLine={false}
-                  tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
-                  domain={[0, 100]}
-                  tickFormatter={(v) => `${v}%`}
-                />
-                <Tooltip
-                  contentStyle={{
-                    background: "var(--background)",
-                    border: "1px solid var(--border)",
-                    borderRadius: "12px",
-                    boxShadow: "0 8px 30px rgba(0,0,0,0.08)",
-                  }}
-                  itemStyle={{ fontSize: 13 }}
-                  formatter={(value) => [`${Number(value).toFixed(1)}%`, undefined]}
-                />
-                <Legend
-                  verticalAlign="top"
-                  height={30}
-                  iconType="circle"
-                  formatter={(value: string) => (
-                    <span className="text-xs text-muted-foreground">{value}</span>
-                  )}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="机构持有"
-                  stroke="#0071e3"
-                  fill="#0071e3"
-                  fillOpacity={0.08}
-                  strokeWidth={2}
-                  dot={false}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="个人持有"
-                  stroke="#ff9500"
-                  fill="#ff9500"
-                  fillOpacity={0.08}
-                  strokeWidth={2}
-                  dot={false}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="内部持有"
-                  stroke="#af52de"
-                  fill="#af52de"
-                  fillOpacity={0.06}
-                  strokeWidth={2}
-                  dot={false}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          {holdStructure && holdStructure.points.length > 0 ? (
+            <>
+              <p className="mt-2 text-xs text-muted-foreground">{holdStructure.note}</p>
+              <div className="mt-3 h-[240px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart
+                    data={holdStructure.points.map((p) => ({
+                      date: p.date.slice(0, 7),
+                      "机构持有": p.institutionPct,
+                      "个人持有": p.individualPct,
+                      "内部持有": p.internalPct,
+                    }))}
+                    margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                    <XAxis
+                      dataKey="date"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                      dy={8}
+                    />
+                    <YAxis
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                      domain={[0, 100]}
+                      tickFormatter={(v) => `${v}%`}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        background: "var(--background)",
+                        border: "1px solid var(--border)",
+                        borderRadius: "12px",
+                        boxShadow: "0 8px 30px rgba(0,0,0,0.08)",
+                      }}
+                      itemStyle={{ fontSize: 13 }}
+                      formatter={(value) => [`${Number(value).toFixed(1)}%`, undefined]}
+                    />
+                    <Legend
+                      verticalAlign="top"
+                      height={30}
+                      iconType="circle"
+                      formatter={(value: string) => (
+                        <span className="text-xs text-muted-foreground">{value}</span>
+                      )}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="机构持有"
+                      stroke="#0071e3"
+                      fill="#0071e3"
+                      fillOpacity={0.08}
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="个人持有"
+                      stroke="#ff9500"
+                      fill="#ff9500"
+                      fillOpacity={0.08}
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="内部持有"
+                      stroke="#af52de"
+                      fill="#af52de"
+                      fillOpacity={0.06}
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </>
+          ) : (
+            <p className="mt-2 text-sm text-muted-foreground">
+              {holdStructureLoading ? "加载中…" : "数据暂时不可用，请重新加载。"}
+            </p>
+          )}
         </section>
       )}
 
