@@ -188,11 +188,45 @@ def drawdown(code: str, period: NavPeriod = NavPeriod.ONE_YEAR) -> list[Drawdown
     return points
 
 
+def _rank_df_from_fund_service() -> pd.DataFrame:
+    """复用 fund_service 已抓到的榜单快照换算成 rank_df。
+
+    fund_service 的排行榜与本模块的 rank_df 拉的是同一组上游表
+    （fund_open_fund_rank_em + fund_exchange_rank_em），两处各拉一遍
+    纯属浪费且多一倍失败概率。快照是 FundSummary 列表：近一年收益是
+    小数（0.25 = 25%），换算回 rank_df 的百分比口径（×100）；
+    没有近一年收益或收益为 0 的条目与本模块自身的过滤口径一致，如实跳过。
+    没有快照时返回空表。
+    """
+    columns = ["基金代码", "基金简称", "近1年", "source"]
+    try:
+        snapshot = fund_service.rankings_snapshot()
+    except Exception:
+        return pd.DataFrame(columns=columns)
+    rows = [
+        {
+            "基金代码": f.code,
+            "基金简称": f.name,
+            "近1年": f.one_year_return * 100,
+            "source": "open",
+        }
+        for f in snapshot
+        if f.one_year_return is not None and f.one_year_return != 0
+    ]
+    df = pd.DataFrame(rows, columns=columns)
+    if df.empty:
+        return df
+    df = df.drop_duplicates(subset=["基金代码"], keep="first")
+    return df.sort_values("近1年", ascending=False).reset_index(drop=True)
+
+
 def _load_rank_df() -> pd.DataFrame:
     """加载开放式基金与场内 ETF 排名数据。
 
-    两个排行榜接口并行调用（原串行最坏 20s+）；两者都失败时返回空表，
-    由上游 peers/ranking 返回空结果，前端显示"暂无数据"。
+    优先复用 fund_service 的榜单快照（同一组上游表，避免重复抓取）；
+    没有快照时才自己并行调用两个排行榜接口（原串行最坏 20s+）；
+    自己抓取也失败时再回退一次快照（可能刚被后台刷新填上），仍为空
+    才返回空表，由上游 peers/ranking 返回空结果，前端显示"暂无数据"。
     绝不使用硬编码基金池伪造排名。
     """
     cache_key = "rank_df"
@@ -200,9 +234,14 @@ def _load_rank_df() -> pd.DataFrame:
     if cached is not None:
         return cached
 
+    reused = _rank_df_from_fund_service()
+    if not reused.empty:
+        fund_service._set_cache(cache_key, reused, ttl=1800)
+        return reused
+
     with ThreadPoolExecutor(max_workers=2) as _ex:
-        _f_open = _ex.submit(_call_akshare, ak.fund_open_fund_rank_em, timeout=10)
-        _f_etf = _ex.submit(_call_akshare, ak.fund_exchange_rank_em, timeout=10)
+        _f_open = _ex.submit(_call_akshare, ak.fund_open_fund_rank_em, timeout=25)
+        _f_etf = _ex.submit(_call_akshare, ak.fund_exchange_rank_em, timeout=25)
         try:
             open_df = _f_open.result()
             open_df = open_df[["基金代码", "基金简称", "近1年"]].copy()
@@ -225,8 +264,13 @@ def _load_rank_df() -> pd.DataFrame:
     df = df.sort_values("近1年", ascending=False).reset_index(drop=True)
 
     if df.empty:
+        # 自己抓取失败：回退到 fund_service 榜单快照换算（可能刚刷新出来）。
+        reused = _rank_df_from_fund_service()
+        if not reused.empty:
+            fund_service._set_cache(cache_key, reused, ttl=1800)
+            return reused
         # 排行榜数据源不可用：返回空表。不构造任何替代排名数据。
-        fund_service._set_cache(cache_key, df, ttl=300)
+        fund_service._set_cache(cache_key, df, ttl=60)
         return df
 
     fund_service._set_cache(cache_key, df, ttl=1800)

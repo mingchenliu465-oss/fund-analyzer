@@ -42,7 +42,7 @@ import {
   getFundNavHistory,
   getFundStatisticsAudit,
   getHoldStructure,
-  getPeerComparison,
+  getPeerComparisonPatient,
   getReturnRanking,
   HoldStructure,
   isFundNotFoundError,
@@ -189,7 +189,7 @@ export default function FundDetailPage() {
     isError: peersError,
   } = useQuery({
     queryKey: ["peers", code],
-    queryFn: () => getPeerComparison(code),
+    queryFn: () => getPeerComparisonPatient(code),
     enabled: !!code,
     staleTime: 30 * 60 * 1000,
     retry: 0,

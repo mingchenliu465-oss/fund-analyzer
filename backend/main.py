@@ -45,12 +45,28 @@ _warmup_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="warmup-
 
 
 def _warmup_caches() -> None:
-    """空闲片刻后只预热基金列表，避免和首页请求争抢资源。"""
+    """空闲片刻后预热基金列表与榜单，避免冷启动后首页/详情页长时间空数据。"""
     time.sleep(2)
+    try:
+        # 先把持久层快照灌回内存 last-good，冷启动一开始就有上次的真数据兜底。
+        fund_service.restore_persisted_snapshots()
+    except Exception as exc:
+        print(f"Warmup snapshot restore failed: {exc}")
     try:
         fund_service.list_all()
     except Exception as exc:
         print(f"Warmup fund list failed: {exc}")
+    try:
+        # rankings() 本身只触发后台刷新线程，不阻塞预热。
+        fund_service.rankings(8)
+    except Exception as exc:
+        print(f"Warmup rankings failed: {exc}")
+    try:
+        from services import analysis_service
+
+        analysis_service._load_rank_df()
+    except Exception as exc:
+        print(f"Warmup rank df failed: {exc}")
 
 
 @asynccontextmanager

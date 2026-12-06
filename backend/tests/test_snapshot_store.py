@@ -1,0 +1,61 @@
+"""持久化快照层测试：未配置时静默降级；序列化往返一致。不连真库。"""
+
+from unittest.mock import patch
+
+import pytest
+
+from models.fund import FundSummary, Sector, TopHolding
+from services import fund_service, snapshot_store
+
+
+def test_snapshot_store_is_noop_without_env(monkeypatch):
+    monkeypatch.delenv("SNAPSHOT_DATABASE_URL", raising=False)
+    assert snapshot_store.load_all() == {}
+    snapshot_store.save("rankings", [{"code": "000001"}])  # 不抛即通过
+
+
+def test_snapshot_store_is_noop_with_unreachable_db(monkeypatch):
+    # 连接串是假的且本测试环境未装/装了 psycopg 都应优雅降级，不抛。
+    monkeypatch.setenv(
+        "SNAPSHOT_DATABASE_URL", "postgresql://invalid:invalid@127.0.0.1:1/invalid"
+    )
+    assert snapshot_store.load_all() == {}
+    snapshot_store.save("rankings", [])
+
+
+def test_serialization_round_trip():
+    summary = FundSummary(
+        code="161725", name="招商中证白酒指数(LOF)A", company="招商基金",
+        type="股票型", nav=0.6054, nav_date="2026-12-04", nav_status="fresh",
+        change_pct=0.65, one_year_return=-0.0561, risk_level="中高", size="-",
+    )
+    holding = TopHolding(name="贵州茅台", code="600519", weight=18.54)
+    sector = Sector(name="制造业", weight=94.47, color="#171717")
+
+    for obj, cls in [(summary, FundSummary), (holding, TopHolding), (sector, Sector)]:
+        payload = obj.model_dump(mode="json", by_alias=True)
+        restored = cls.model_validate(payload)
+        assert restored == obj
+
+
+def test_restore_persisted_snapshots_fills_last_good():
+    summary = FundSummary(
+        code="161725", name="招商中证白酒指数(LOF)A", company="招商基金",
+        type="股票型", nav=0.6054, risk_level="中高", size="-",
+    )
+    holding = TopHolding(name="贵州茅台", code="600519", weight=18.54)
+    sector = Sector(name="制造业", weight=94.47, color="#171717")
+    fake_db = {
+        "rankings": [summary.model_dump(mode="json", by_alias=True)],
+        "holdings:161725": [holding.model_dump(mode="json", by_alias=True)],
+        "sectors:161725": [sector.model_dump(mode="json", by_alias=True)],
+        "unrelated:key": [{"whatever": 1}],  # 非三类 key 应被忽略
+    }
+    with patch.dict(fund_service._CACHE, {}, clear=True), patch.object(
+        snapshot_store, "load_all", return_value=fake_db
+    ):
+        fund_service.restore_persisted_snapshots()
+        assert fund_service._get_last_good("rankings") == [summary]
+        assert fund_service._get_last_good("holdings:161725") == [holding]
+        assert fund_service._get_last_good("sectors:161725") == [sector]
+        assert fund_service.rankings_snapshot() == [summary]

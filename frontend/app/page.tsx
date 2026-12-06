@@ -27,7 +27,7 @@ import {
   getMarketIndices,
   getMarketStatus,
   getPortfolioOverview,
-  getFundRankings,
+  getFundRankingsPatient,
   getRecentlyWatched,
 } from "@/services/fund";
 
@@ -102,7 +102,7 @@ export default function HomePage() {
 
   const { data: rankings = [], isError: rankingsFailed } = useQuery({
     queryKey: ["rankings", 8],
-    queryFn: () => getFundRankings(8),
+    queryFn: () => getFundRankingsPatient(8),
     staleTime: STALE_TIME.rankings,
   });
 

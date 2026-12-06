@@ -382,6 +382,7 @@ const DEFAULT_TIMEOUT_MS = 30000; // 30 秒超时（后端 akshare 冷启动可�
 const FAST_READ_TIMEOUT_MS = 2500;
 const DETAIL_TIMEOUT_MS = 30000;
 const MARKET_TIMEOUT_MS = 20000;
+const RANKINGS_TIMEOUT_MS = 30000; // 排行榜后端冷启动时快照为空/抓取慢，不能用 2.5 秒快速失败
 
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number) {
@@ -672,8 +673,35 @@ export async function getFundRankings(limit = 10): Promise<FundSummary[]> {
   return fetchJson<FundSummary[]>(
     `/api/funds/rankings?limit=${limit}`,
     undefined,
-    FAST_READ_TIMEOUT_MS
+    RANKINGS_TIMEOUT_MS
   );
+}
+
+// 冷启动时后端榜单快照先是空的、随后才刷新出数据：空结果不等于"没有数据"。
+// 最多尝试 5 次、每次间隔 5 秒，拿到首个非空结果就返回；中间的请求错误先吞掉，
+// 全部尝试仍为空才返回最后一次的结果（空数组），由页面如实显示暂无数据。
+async function fetchUntilNonEmpty<T>(
+  fn: () => Promise<T[]>,
+  attempts = 5,
+  delayMs = 5000
+): Promise<T[]> {
+  let last: T[] = [];
+  for (let i = 0; i < attempts; i++) {
+    try {
+      last = await fn();
+      if (last.length > 0) return last;
+    } catch {
+      // 冷启动中后端可能还没起来，继续下一次尝试。
+    }
+    if (i < attempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return last;
+}
+
+export async function getFundRankingsPatient(limit = 10): Promise<FundSummary[]> {
+  return fetchUntilNonEmpty(() => getFundRankings(limit));
 }
 
 // ── 最近浏览（本地 localStorage，替代后端"最近关注=持仓"的误导逻辑）──
@@ -803,6 +831,10 @@ export async function getPeerComparison(code: string): Promise<PeerComparison[]>
     undefined,
     DETAIL_TIMEOUT_MS
   );
+}
+
+export async function getPeerComparisonPatient(code: string): Promise<PeerComparison[]> {
+  return fetchUntilNonEmpty(() => getPeerComparison(code));
 }
 
 // ── 真实持仓 API ──

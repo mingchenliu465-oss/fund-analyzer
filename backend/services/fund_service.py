@@ -79,6 +79,73 @@ def _set_cache(key: str, value: Any, ttl: int = _DEFAULT_TTL_SECONDS) -> None:
 
 
 # ---------------------------------------------------------------------------
+# last-good 快照：与普通缓存同字典、独立 key、超长 TTL，本质是"上一次成功
+# 抓到的真实数据"。抓取失败时用它兜底（哪怕已过期），而不是把空结果当
+# 成功缓存下来——冷启动/上游抖动时页面宁可显示上次的真数据，也不显示空。
+# 放在同一个 _CACHE 字典里，测试与运维清缓存时一并清掉，不会串味。
+# ---------------------------------------------------------------------------
+
+_LAST_GOOD_TTL_SECONDS = 10 * 365 * 86400  # 进程生命周期内不过期（服务重启即清空）
+
+
+def _set_last_good(key: str, value: Any) -> None:
+    _CACHE[f"{key}:last_good"] = (value, time.time() + _LAST_GOOD_TTL_SECONDS)
+
+
+def _get_last_good(key: str) -> Any | None:
+    entry = _CACHE.get(f"{key}:last_good")
+    return entry[0] if entry else None
+
+
+# ---------------------------------------------------------------------------
+# 持久化快照（可选层，见 services/snapshot_store.py）：成功抓到的数据在
+# 后台线程里再存一份到外部 Postgres，进程重启后由 restore 灌回 last-good。
+# 交互请求路径绝不同步写库；快照层未配置/不可达时全部静默降级。
+# ---------------------------------------------------------------------------
+
+
+def _persist_snapshot(key: str, payload: Any) -> None:
+    try:
+        from services import snapshot_store
+
+        Thread(
+            target=snapshot_store.save,
+            args=(key, payload),
+            daemon=True,
+            name="snapshot-save",
+        ).start()
+    except Exception as exc:
+        logger.warning("snapshot persist spawn failed for %s: %s", key, exc)
+
+
+def restore_persisted_snapshots() -> None:
+    """启动预热时调用：把持久层快照灌进内存 last-good（仅三类 key）。"""
+    try:
+        from services import snapshot_store
+
+        data = snapshot_store.load_all()
+    except Exception as exc:
+        logger.warning("snapshot restore failed: %s", exc)
+        return
+    for key, payload in data.items():
+        try:
+            if key == "rankings":
+                items = [FundSummary.model_validate(d) for d in payload]
+                if items:
+                    _set_last_good("rankings", items)
+            elif key.startswith("holdings:"):
+                items = [TopHolding.model_validate(d) for d in payload]
+                if items:
+                    _set_last_good(key, items)
+            elif key.startswith("sectors:"):
+                items = [Sector.model_validate(d) for d in payload]
+                if items:
+                    _set_last_good(key, items)
+        except Exception as exc:
+            logger.warning("snapshot restore failed for %s: %s", key, exc)
+
+
+# ---------------------------------------------------------------------------
 # 基金列表落盘缓存：内存缓存之外的最后一层真实数据快照。
 # 拉取成功时落盘；拉取失败且内存无缓存时读回这份旧列表（列表项自带
 # nav_date/nav_status，旧数据的日期与新鲜度不会被篡改）。这与 rankings
@@ -135,6 +202,9 @@ _AKSHARE_TIMEOUT = 3  # 交互请求快速失败并回退缓存，避免页面�
 # 串行，默认 3 秒偏紧（条目 2 审计：抖动时首拉失败、错误信息又为空）。
 # 只给这两路放宽到 15 秒；其余交互类调用继续用默认快速失败，不全局放大。
 _NAV_HISTORY_TIMEOUT = 15
+# 持仓/行业配置是全量披露表（所有季度一次返回），东方财富冷启动时
+# 常超过默认 3 秒；只给这两路放宽到 20 秒，其余调用不放大。
+_PORTFOLIO_TIMEOUT = 20
 
 _AkExecute = TypeVar("_AkExecute")
 
@@ -1043,7 +1113,7 @@ _HOLDINGS_CACHE_TTL = 86400  # 24 小时（季报数据不常变）
 # 抓取**失败**时只能短缓存：一次网络抖动若按 24 小时缓存空结果，会让这只基金的
 # 重仓/行业整整一天都是空的（而数据其实拿得到）。空结果本身也可能是合法稳态
 # （例如股票持仓为空的债基），所以只有异常路径用短 TTL。
-_HOLDINGS_FAILURE_TTL = 300  # 5 分钟
+_HOLDINGS_FAILURE_TTL = 60  # 历史常量（失败路径已改为 last-good 兜底、不再写空缓存；保留供旧测试引用）
 _HOLDINGS_AS_OF: dict[str, str | None] = {}
 _SECTORS_AS_OF: dict[str, str | None] = {}
 
@@ -1111,7 +1181,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
 
     try:
         # 空日期让上游返回最新可用披露期；固定年份会把过期季报冒充当前持仓。
-        df = _call_akshare(ak.fund_portfolio_hold_em, symbol=code, date="")
+        df = _call_akshare(ak.fund_portfolio_hold_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
         if df.empty or "季度" not in df.columns:
             _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
             return None
@@ -1144,11 +1214,18 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
                 )
             )
         _set_cache(cache_key, holdings, _HOLDINGS_CACHE_TTL)
+        if holdings:
+            _set_last_good(cache_key, holdings)
+            _persist_snapshot(
+                cache_key, [h.model_dump(mode="json", by_alias=True) for h in holdings]
+            )
         return holdings if holdings else None
     except Exception as exc:
         logger.warning("Real holdings fetch failed for %s: %s", code, exc)
-        _set_cache(cache_key, [], _HOLDINGS_FAILURE_TTL)
-        return None
+        # 失败不再缓存空结果：有上次成功快照就先顶着（哪怕已过期），
+        # 没有才如实返回空；下一次请求会直接重试上游。
+        last_good = _get_last_good(cache_key)
+        return last_good if last_good else None
 
 
 def _fetch_real_sectors(code: str) -> list[Sector] | None:
@@ -1168,7 +1245,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         return cached if cached else None
 
     try:
-        df = _call_akshare(ak.fund_portfolio_industry_allocation_em, symbol=code, date="")
+        df = _call_akshare(ak.fund_portfolio_industry_allocation_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
         if df.empty:
             _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
             return None
@@ -1245,11 +1322,17 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
             for i, (name, weight) in enumerate(deduped[:10])
         ]
         _set_cache(cache_key, sectors, _HOLDINGS_CACHE_TTL)
+        if sectors:
+            _set_last_good(cache_key, sectors)
+            _persist_snapshot(
+                cache_key, [x.model_dump(mode="json", by_alias=True) for x in sectors]
+            )
         return sectors if sectors else None
     except Exception as exc:
         logger.warning("Real sectors fetch failed for %s: %s", code, exc)
-        _set_cache(cache_key, [], _HOLDINGS_FAILURE_TTL)
-        return None
+        # 同持仓：失败不缓存空结果，优先返回上次成功快照。
+        last_good = _get_last_good(cache_key)
+        return last_good if last_good else None
 
 
 def _tags_for(name: str, ftype: str) -> list[str]:
@@ -1297,7 +1380,7 @@ def rankings(limit: int = 10) -> list[FundSummary]:
     global _RANKINGS_RETRY_AT
     entry = _CACHE.get("rankings")  # Retain expired successful snapshots.
     # 没有任何真实快照时返回空列表，而不是硬编码的替代榜单。
-    snapshot = entry[0] if entry else []
+    snapshot = entry[0] if entry else (_get_last_good("rankings") or [])
     if (entry is None or time.time() >= entry[1]) and time.monotonic() >= _RANKINGS_RETRY_AT:
         if _RANKINGS_LOCK.acquire(blocking=False):
             # Recheck after acquiring: another worker may have just finished.
@@ -1319,6 +1402,10 @@ def _refresh_rankings() -> None:
         fresh = _fetch_rankings()
         if fresh:
             _set_cache("rankings", fresh, _LIST_TTL_SECONDS)
+            _set_last_good("rankings", fresh)
+            _persist_snapshot(
+                "rankings", [f.model_dump(mode="json", by_alias=True) for f in fresh]
+            )
     except Exception:
         logger.warning("Rankings refresh failed; retaining snapshot", exc_info=True)
     finally:
@@ -1378,12 +1465,51 @@ def _fetch_rankings() -> list[FundSummary]:
             seen.add(f.code)
             unique.append(f)
     unique.sort(key=lambda f: f.one_year_return if f.one_year_return is not None else float("-inf"), reverse=True)
+
+    # 前 10 条补真实风险等级：榜单源没有波动率、不能按类型猜，改用各自的
+    # 真实净值历史现算。本函数只在后台刷新线程里跑，逐只计算可接受；
+    # 算不出（历史不足/上游异常）就保持 None，前端如实显示"—"，不中断榜单。
+    for i, f in enumerate(unique[:10]):
+        level = _ranking_risk_level(f)
+        if level is not None:
+            unique[i] = f.model_copy(update={"risk_level": level})
     return unique
+
+
+def _ranking_risk_level(f: FundSummary) -> str | None:
+    """由真实净值历史推导风险等级；结果缓存 24 小时，失败返回 None 不猜。"""
+    cache_key = f"risk:{f.code}"
+    cached = _get_cache(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        nav_df = _fetch_nav_history(f.code)
+        if len(nav_df) < 3:
+            return None
+        level = _metrics_from_nav(nav_df, f.type).risk_level
+    except Exception as exc:
+        logger.warning("Rankings risk level failed for %s: %s", f.code, exc)
+        return None
+    if level is not None:
+        _set_cache(cache_key, level, 86400)
+    return level
 
 
 def popular(limit: int = 6) -> list[FundSummary]:
     """返回热门基金（默认用排行榜前 N 条）。"""
     return rankings(limit)
+
+
+def rankings_snapshot() -> list[FundSummary]:
+    """当前内存中的榜单快照（可为过期快照/last-good）；不触发任何抓取。
+
+    供 analysis_service 复用同一份榜单数据，避免两处各拉一遍相同的
+    上游排行榜表。没有任何快照时返回空列表。
+    """
+    entry = _CACHE.get("rankings")
+    if entry and entry[0]:
+        return entry[0]
+    return _get_last_good("rankings") or []
 
 
 def search(query: str) -> list[FundSummary]:
