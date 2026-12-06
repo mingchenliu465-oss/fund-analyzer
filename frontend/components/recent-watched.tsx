@@ -20,7 +20,7 @@ export function RecentWatched({ funds }: RecentWatchedProps) {
   }
 
   return (
-    <div className="space-y-3">
+    <div>
       {funds.map((fund) => {
         // 涨跌幅缺失时后端返回 null。`?? 0` 会渲染成"上涨箭头 + +0.00%"，
         // 把"拿不到行情"伪装成一个真实的持平报价。
@@ -29,17 +29,17 @@ export function RecentWatched({ funds }: RecentWatchedProps) {
         <Link
           key={fund.code}
           href={`/fund/${fund.code}`}
-          className="flex items-center justify-between rounded-xl border border-border bg-background p-3 transition-colors hover:bg-muted/40"
+          className="flex items-center justify-between gap-3 border-b border-border/60 py-2.5 transition-colors last:border-0 hover:bg-muted/40"
         >
           <div className="min-w-0 flex-1">
-            <div className="truncate font-medium">{fund.name ?? "—"}</div>
+            <div className="truncate text-sm font-medium">{fund.name ?? "—"}</div>
             <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
               <span>{fund.code}</span>
               <span>·</span>
               <Badge variant="outline">{fund.type ?? "—"}</Badge>
             </div>
           </div>
-          <div className="ml-3 text-right">
+          <div className="shrink-0 text-right">
             <div className="text-sm font-medium tabular-nums">{formatCurrency(fund.nav, 4)}</div>
             <div
               className={`inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${
