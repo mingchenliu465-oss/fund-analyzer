@@ -32,21 +32,24 @@ import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
 import {
-  ApiError,
-  HoldStructure,
-  NavPeriod,
+  FUND_DETAIL_MAX_RETRIES,
   formatPercent,
   formatRatio,
+  fundDetailRetryDelay,
   getFundDetail,
   getFundDrawdownHistory,
   getFundKlineHistory,
   getFundNavHistory,
-  KlinePoint,
   getFundStatisticsAudit,
   getHoldStructure,
   getPeerComparison,
   getReturnRanking,
+  HoldStructure,
+  isFundNotFoundError,
+  KlinePoint,
+  NavPeriod,
   recordBrowsedFund,
+  shouldRetryFundDetail,
 } from "@/services/fund";
 import { useFundSearch } from "@/hooks/use-fund-search";
 
@@ -88,16 +91,21 @@ export default function FundDetailPage() {
   }));
 
   // ── React Query: 基金详情（5 分钟缓存）──
+  // 冷启动/超时/5xx/网络错误都是暂时性失败，自动退避重试（1s/2s/4s，最多再试 3 次）；
+  // 只有 HTTP 404 才表示基金不存在，不做重试。重试期间查询仍处于 pending，页面显示加载态。
   const {
     data: fund,
     isLoading: fundLoading,
     error: fundError,
+    failureCount: fundFailureCount,
+    refetch: refetchFund,
   } = useQuery({
     queryKey: ["fundDetail", code],
     queryFn: () => getFundDetail(code),
     enabled: !!code,
     staleTime: 5 * 60 * 1000,
-    retry: 0,
+    retry: shouldRetryFundDetail,
+    retryDelay: fundDetailRetryDelay,
   });
 
   // 查看基金详情后，记录到"最近浏览"（供首页面板展示）
@@ -227,8 +235,20 @@ export default function FundDetailPage() {
     );
   }
 
-  if (!fund && (fundError || fund === null)) {
-    const notFound = fundError instanceof ApiError && fundError.status === 404;
+  if (!fund && fundLoading) {
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-20 text-center text-muted-foreground sm:px-6">
+        {fundFailureCount > 0
+          ? `数据加载暂时失败，正在自动重试（第 ${Math.min(fundFailureCount, FUND_DETAIL_MAX_RETRIES)}/${FUND_DETAIL_MAX_RETRIES} 次）…`
+          : "加载中…"}
+      </div>
+    );
+  }
+
+  if (!fund && fundError) {
+    // 只有接口真正返回 404 才是"未找到基金"。超时、网络错误、5xx、请求被中止等
+    // 暂时性失败在自动重试用尽后，只能诚实地显示"暂时不可用"并提供手动重试。
+    const notFound = isFundNotFoundError(fundError);
     return (
       <div className="mx-auto max-w-5xl px-4 py-20 text-center sm:px-6">
         <AlertTriangle className="mx-auto h-12 w-12 text-warning" />
@@ -236,13 +256,27 @@ export default function FundDetailPage() {
           {notFound ? `未找到基金 ${code}` : "基金数据暂时不可用"}
         </h1>
         <p className="mt-2 text-muted-foreground">
-          {notFound ? "请检查基金代码是否正确，或返回首页搜索。" : "请稍后重试。"}
+          {notFound
+            ? "请检查基金代码是否正确，或返回首页搜索。"
+            : "可能是网络波动或服务暂时不可用，请稍后重试。"}
         </p>
-        <Link href="/" className="mt-6 inline-block">
-          <Button className="h-12 bg-foreground px-6 text-background hover:bg-foreground/90">
-            <ArrowLeft className="mr-2 h-4 w-4" /> 返回首页
-          </Button>
-        </Link>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+          {!notFound && (
+            <Button
+              onClick={() => {
+                void refetchFund();
+              }}
+              className="h-12 bg-foreground px-6 text-background hover:bg-foreground/90"
+            >
+              重试
+            </Button>
+          )}
+          <Link href="/" className="inline-block">
+            <Button className="h-12 bg-foreground px-6 text-background hover:bg-foreground/90">
+              <ArrowLeft className="mr-2 h-4 w-4" /> 返回首页
+            </Button>
+          </Link>
+        </div>
       </div>
     );
   }

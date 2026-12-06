@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ApiError,
   countConclusions,
   formatCurrency,
   formatPercent,
   formatPercentValue,
+  FUND_DETAIL_MAX_RETRIES,
+  fundDetailRetryDelay,
+  isFundNotFoundError,
   plainBacktestSummary,
   plainHistoryFrequencySummary,
+  shouldRetryFundDetail,
 } from "./fund";
 
 // 两种百分比语义必须分清（这是"首页累计收益率被放大 100 倍"的根因）：
@@ -152,5 +157,51 @@ describe("plainHistoryFrequencySummary 只复述数字，不加对未来的判�
       refusal_reason: "可用历史仅约 1.5 年，不足 3 年，按数据纪律拒绝出结论",
     });
     expect(text).toContain("不足 3 年");
+  });
+});
+
+// 详情页冷启动误报"未找到基金"的根因：把任何失败都当成 404。
+// 只有接口真正返回 HTTP 404 才是未找到；超时/网络/5xx/中止都属于暂时性失败。
+describe("基金详情错误分类：只有 HTTP 404 才算未找到", () => {
+  it("ApiError 404 判定为未找到", () => {
+    expect(isFundNotFoundError(new ApiError("not found", 404))).toBe(true);
+  });
+
+  it("非 404 的 ApiError（5xx/4xx）不算未找到", () => {
+    for (const status of [400, 401, 403, 429, 500, 502, 503, 504]) {
+      expect(isFundNotFoundError(new ApiError(`status ${status}`, status))).toBe(false);
+    }
+  });
+
+  it("超时、网络错误、请求中止等普通错误不算未找到", () => {
+    expect(isFundNotFoundError(new Error("请求超时（30秒）"))).toBe(false);
+    expect(isFundNotFoundError(new TypeError("Failed to fetch"))).toBe(false);
+    expect(isFundNotFoundError(new DOMException("aborted", "AbortError"))).toBe(false);
+    expect(isFundNotFoundError(null)).toBe(false);
+    expect(isFundNotFoundError(undefined)).toBe(false);
+  });
+});
+
+describe("基金详情重试策略：非 404 失败退避重试，最多再试 3 次", () => {
+  it("404 立即放弃，不重试", () => {
+    expect(shouldRetryFundDetail(0, new ApiError("not found", 404))).toBe(false);
+  });
+
+  it("暂时性失败在前 3 次失败后继续重试，第 4 次失败后停止", () => {
+    const timeout = new Error("请求超时");
+    expect(FUND_DETAIL_MAX_RETRIES).toBe(3);
+    for (let failed = 0; failed < FUND_DETAIL_MAX_RETRIES; failed++) {
+      expect(shouldRetryFundDetail(failed, timeout)).toBe(true);
+    }
+    expect(shouldRetryFundDetail(FUND_DETAIL_MAX_RETRIES, timeout)).toBe(false);
+  });
+
+  it("5xx 与网络错误同样会重试", () => {
+    expect(shouldRetryFundDetail(0, new ApiError("bad gateway", 502))).toBe(true);
+    expect(shouldRetryFundDetail(0, new TypeError("Failed to fetch"))).toBe(true);
+  });
+
+  it("退避间隔依次为 1s、2s、4s", () => {
+    expect([0, 1, 2].map(fundDetailRetryDelay)).toEqual([1000, 2000, 4000]);
   });
 });

@@ -380,13 +380,40 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 
 const DEFAULT_TIMEOUT_MS = 30000; // 30 秒超时（后端 akshare 冷启动可能较慢，15s 偏紧）
 const FAST_READ_TIMEOUT_MS = 2500;
-const DETAIL_TIMEOUT_MS = 8000;
+const DETAIL_TIMEOUT_MS = 30000;
 const MARKET_TIMEOUT_MS = 20000;
 
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number) {
     super(message);
   }
+}
+
+// ── 基金详情请求的失败分类与重试策略 ──
+//
+// 后端冷启动/超时/5xx/网络中断都只是暂时性失败，不能当成"基金不存在"。
+// 只有接口真正返回 HTTP 404 才是"未找到基金"；其余失败按下述节奏自动重试：
+// 第 1 次失败后等 1s，第 2 次后等 2s，第 3 次后等 4s，共再试 3 次。
+export const FUND_DETAIL_MAX_RETRIES = 3;
+export const FUND_DETAIL_RETRY_DELAYS_MS: readonly number[] = [1000, 2000, 4000];
+
+/** 只有真实 HTTP 404 才应呈现为"未找到基金"。 */
+export function isFundNotFoundError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+/** React Query retry 回调：404 立即放弃，其他失败最多再试 3 次。 */
+export function shouldRetryFundDetail(failureCount: number, error: unknown): boolean {
+  if (isFundNotFoundError(error)) return false;
+  return failureCount < FUND_DETAIL_MAX_RETRIES;
+}
+
+/** React Query retryDelay 回调：1s / 2s / 4s 退避。 */
+export function fundDetailRetryDelay(failureCount: number): number {
+  return (
+    FUND_DETAIL_RETRY_DELAYS_MS[failureCount] ??
+    FUND_DETAIL_RETRY_DELAYS_MS[FUND_DETAIL_RETRY_DELAYS_MS.length - 1]
+  );
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
