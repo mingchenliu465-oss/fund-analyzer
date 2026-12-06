@@ -270,7 +270,9 @@ def _load_rank_df() -> pd.DataFrame:
             fund_service._set_cache(cache_key, reused, ttl=1800)
             return reused
         # 排行榜数据源不可用：返回空表。不构造任何替代排名数据。
-        fund_service._set_cache(cache_key, df, ttl=60)
+        # 空表不写缓存：启动预热可能抢在榜单快照就绪之前跑到这里，
+        # 把空钉住 60 秒会让前端的耐心重试整段窗口都吃到空结果；
+        # 不缓存则下一次调用立刻重试（优先复用快照，成本低）。
         return df
 
     fund_service._set_cache(cache_key, df, ttl=1800)
