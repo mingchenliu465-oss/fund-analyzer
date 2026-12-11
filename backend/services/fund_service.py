@@ -118,8 +118,22 @@ def _persist_snapshot(key: str, payload: Any) -> None:
         logger.warning("snapshot persist spawn failed for %s: %s", key, exc)
 
 
+def _snapshot_items_and_as_of(payload: Any) -> tuple[list, str | None]:
+    """拆快照 payload：新格式信封 {"items": [...], "as_of": 报告期}，
+    旧格式是裸列表（无报告期，as_of 为 None，调用方用生成时间兜底披露）。"""
+    if isinstance(payload, dict):
+        return payload.get("items") or [], payload.get("as_of")
+    return payload or [], None
+
+
 def restore_persisted_snapshots() -> None:
-    """启动预热时调用：把持久层快照灌进内存 last-good（仅三类 key）。"""
+    """启动预热时调用：把持久层快照灌进内存 last-good（仅三类 key）。
+
+    恢复的是**上次成功数据**，新鲜度必须如实降级（2026-12-11 审计）：
+    榜单条目保存时的 nav_status=fresh 不得原样恢复——降为 stale 并带
+    snapshot_at（快照生成时间）；持仓/行业的报告期 as_of 一并恢复，
+    旧格式快照没有报告期时用「快照生成于 <日期>」披露，不冒充报告期。
+    """
     try:
         from services import snapshot_store
 
@@ -127,20 +141,45 @@ def restore_persisted_snapshots() -> None:
     except Exception as exc:
         logger.warning("snapshot restore failed: %s", exc)
         return
-    for key, payload in data.items():
+    for key, entry in data.items():
         try:
+            # load_all 新契约 {payload, updated_at}；容忍旧契约裸 payload，
+            # 避免任何一处调用方/测试替身没跟上就整批恢复失败。
+            if isinstance(entry, dict) and "payload" in entry:
+                payload, updated_at = entry["payload"], entry.get("updated_at")
+            else:
+                payload, updated_at = entry, None
+            raw_items, as_of = _snapshot_items_and_as_of(payload)
             if key == "rankings":
-                items = [FundSummary.model_validate(d) for d in payload]
+                items = []
+                for d in raw_items:
+                    item = FundSummary.model_validate(d)
+                    items.append(
+                        item.model_copy(
+                            update={
+                                "nav_status": (
+                                    NAV_STATUS_STALE
+                                    if item.nav_status == NAV_STATUS_FRESH
+                                    else item.nav_status
+                                ),
+                                "snapshot_at": updated_at,
+                            }
+                        )
+                    )
                 if items:
                     _set_last_good("rankings", items)
-            elif key.startswith("holdings:"):
-                items = [TopHolding.model_validate(d) for d in payload]
+            elif key.startswith(("holdings:", "sectors:")):
+                is_holdings = key.startswith("holdings:")
+                cls = TopHolding if is_holdings else Sector
+                items = [cls.model_validate(d) for d in raw_items]
                 if items:
                     _set_last_good(key, items)
-            elif key.startswith("sectors:"):
-                items = [Sector.model_validate(d) for d in payload]
-                if items:
-                    _set_last_good(key, items)
+                    code = key.split(":", 1)[1]
+                    label = as_of or (
+                        f"快照生成于 {str(updated_at)[:10]}" if updated_at else None
+                    )
+                    if label:
+                        (_HOLDINGS_AS_OF if is_holdings else _SECTORS_AS_OF)[code] = label
         except Exception as exc:
             logger.warning("snapshot restore failed for %s: %s", key, exc)
 
@@ -1216,8 +1255,14 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
         _set_cache(cache_key, holdings, _HOLDINGS_CACHE_TTL)
         if holdings:
             _set_last_good(cache_key, holdings)
+            # 信封带报告期：只存列表会在重启恢复后丢掉 as_of，
+            # 页面只能显示无日期的旧持仓（2026-12-11 审计）。
             _persist_snapshot(
-                cache_key, [h.model_dump(mode="json", by_alias=True) for h in holdings]
+                cache_key,
+                {
+                    "items": [h.model_dump(mode="json", by_alias=True) for h in holdings],
+                    "as_of": str(latest_quarter),
+                },
             )
         return holdings if holdings else None
     except Exception as exc:
@@ -1325,7 +1370,11 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         if sectors:
             _set_last_good(cache_key, sectors)
             _persist_snapshot(
-                cache_key, [x.model_dump(mode="json", by_alias=True) for x in sectors]
+                cache_key,
+                {
+                    "items": [x.model_dump(mode="json", by_alias=True) for x in sectors],
+                    "as_of": str(latest_period),
+                },
             )
         return sectors if sectors else None
     except Exception as exc:
@@ -1404,7 +1453,8 @@ def _refresh_rankings() -> None:
             _set_cache("rankings", fresh, _LIST_TTL_SECONDS)
             _set_last_good("rankings", fresh)
             _persist_snapshot(
-                "rankings", [f.model_dump(mode="json", by_alias=True) for f in fresh]
+                "rankings",
+                {"items": [f.model_dump(mode="json", by_alias=True) for f in fresh]},
             )
     except Exception:
         logger.warning("Rankings refresh failed; retaining snapshot", exc_info=True)

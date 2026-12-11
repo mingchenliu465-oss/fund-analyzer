@@ -17,6 +17,10 @@ class FundSummary(BaseModel):
     # 新鲜度状态：fresh / stale / inactive / unavailable / unknown。
     # 见 fund_service.nav_data_status 的状态模型。
     nav_status: str | None = Field(default=None, alias="navStatus")
+    # 仅当本条来自持久化快照恢复（上次成功数据）时有值：快照生成时间
+    # （ISO 字符串）。实时抓取的数据为 None。前端据此披露「上次成功数据」，
+    # 恢复时 nav_status 的 fresh 会被降级为 stale，不冒充当前数据。
+    snapshot_at: str | None = Field(default=None, alias="snapshotAt")
     change_pct: float | None = Field(default=None, alias="changePct")
     one_year_return: float | None = Field(default=None, alias="oneYearReturn")
     risk_level: str | None = Field(default=None, alias="riskLevel")

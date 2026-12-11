@@ -39,23 +39,67 @@ def test_serialization_round_trip():
 
 
 def test_restore_persisted_snapshots_fills_last_good():
+    # 保存时是 fresh：恢复后必须降级 stale 并带生成时间，不得冒充当前数据。
     summary = FundSummary(
         code="161725", name="招商中证白酒指数(LOF)A", company="招商基金",
-        type="股票型", nav=0.6054, risk_level="中高", size="-",
+        type="股票型", nav=0.6054, nav_date="2026-12-04", nav_status="fresh",
+        risk_level="中高", size="-",
     )
     holding = TopHolding(name="贵州茅台", code="600519", weight=18.54)
     sector = Sector(name="制造业", weight=94.47, color="#171717")
+    updated_at = "2026-12-09T20:01:00+08:00"
     fake_db = {
-        "rankings": [summary.model_dump(mode="json", by_alias=True)],
-        "holdings:161725": [holding.model_dump(mode="json", by_alias=True)],
-        "sectors:161725": [sector.model_dump(mode="json", by_alias=True)],
-        "unrelated:key": [{"whatever": 1}],  # 非三类 key 应被忽略
+        "rankings": {
+            "payload": {"items": [summary.model_dump(mode="json", by_alias=True)]},
+            "updated_at": updated_at,
+        },
+        "holdings:161725": {
+            "payload": {
+                "items": [holding.model_dump(mode="json", by_alias=True)],
+                "as_of": "2026年2季度",
+            },
+            "updated_at": updated_at,
+        },
+        "sectors:161725": {
+            "payload": {
+                "items": [sector.model_dump(mode="json", by_alias=True)],
+                "as_of": "2026-06-30",
+            },
+            "updated_at": updated_at,
+        },
+        "unrelated:key": {"payload": [{"whatever": 1}], "updated_at": updated_at},
     }
-    with patch.dict(fund_service._CACHE, {}, clear=True), patch.object(
+    with patch.dict(fund_service._CACHE, {}, clear=True), patch.dict(
+        fund_service._HOLDINGS_AS_OF, {}, clear=True
+    ), patch.dict(fund_service._SECTORS_AS_OF, {}, clear=True), patch.object(
         snapshot_store, "load_all", return_value=fake_db
     ):
         fund_service.restore_persisted_snapshots()
-        assert fund_service._get_last_good("rankings") == [summary]
+        restored = fund_service._get_last_good("rankings")
+        assert len(restored) == 1
+        assert restored[0].nav_status == "stale"
+        assert restored[0].snapshot_at == updated_at
+        assert restored[0].nav == summary.nav
         assert fund_service._get_last_good("holdings:161725") == [holding]
         assert fund_service._get_last_good("sectors:161725") == [sector]
-        assert fund_service.rankings_snapshot() == [summary]
+        assert fund_service._HOLDINGS_AS_OF["161725"] == "2026年2季度"
+        assert fund_service._SECTORS_AS_OF["161725"] == "2026-06-30"
+        assert fund_service.rankings_snapshot() == restored
+
+
+def test_restore_legacy_list_payload_uses_snapshot_time_label():
+    # 旧格式快照（裸列表、无报告期）：as_of 用生成时间披露，不冒充报告期，
+    # 也不能恢复成 None 让页面显示无日期的旧数据。
+    holding = TopHolding(name="贵州茅台", code="600519", weight=18.54)
+    fake_db = {
+        "holdings:161725": {
+            "payload": [holding.model_dump(mode="json", by_alias=True)],
+            "updated_at": "2026-12-09T20:01:00+08:00",
+        },
+    }
+    with patch.dict(fund_service._CACHE, {}, clear=True), patch.dict(
+        fund_service._HOLDINGS_AS_OF, {}, clear=True
+    ), patch.object(snapshot_store, "load_all", return_value=fake_db):
+        fund_service.restore_persisted_snapshots()
+        assert fund_service._get_last_good("holdings:161725") == [holding]
+        assert fund_service._HOLDINGS_AS_OF["161725"] == "快照生成于 2026-12-09"

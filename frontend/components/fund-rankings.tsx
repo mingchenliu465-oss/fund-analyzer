@@ -18,8 +18,16 @@ export function FundRankings({ funds }: FundRankingsProps) {
     );
   }
 
+  // 恢复的持久化快照是上次成功数据，必须披露生成时间，不得冒充实时榜单。
+  const snapshotAt = funds.find((f) => f.snapshotAt)?.snapshotAt;
+
   return (
     <div className="overflow-x-auto">
+      {snapshotAt ? (
+        <p className="px-3 py-2 text-xs text-muted-foreground">
+          上次成功数据 · 生成于 {snapshotAt.slice(0, 16).replace("T", " ")}
+        </p>
+      ) : null}
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b border-border text-left text-muted-foreground">

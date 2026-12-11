@@ -34,8 +34,13 @@ def _connect():
     return psycopg.connect(url, connect_timeout=5)
 
 
-def load_all() -> dict[str, Any]:
-    """读取全部快照 {key: payload}；任何失败返回空 dict。"""
+def load_all() -> dict[str, dict[str, Any]]:
+    """读取全部快照 {key: {"payload": ..., "updated_at": iso|None}}。
+
+    updated_at 是快照的**生成时间**，必须一并传给调用方：恢复出来的
+    是上次成功数据，调用方要据此标 stale 并向用户披露生成时间，不能
+    让旧快照继续冒充 fresh（2026-12-11 审计发现）。任何失败返回空 dict。
+    """
     conn = None
     try:
         conn = _connect()
@@ -43,8 +48,14 @@ def load_all() -> dict[str, Any]:
             return {}
         with conn.cursor() as cur:
             cur.execute(_TABLE_DDL)
-            cur.execute("SELECT key, payload FROM fa_snapshots")
-            return {key: payload for key, payload in cur.fetchall()}
+            cur.execute("SELECT key, payload, updated_at FROM fa_snapshots")
+            return {
+                key: {
+                    "payload": payload,
+                    "updated_at": updated_at.isoformat() if updated_at else None,
+                }
+                for key, payload, updated_at in cur.fetchall()
+            }
     except Exception as exc:
         logger.warning("snapshot load_all failed: %s", exc)
         return {}

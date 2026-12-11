@@ -21,6 +21,8 @@ export interface FundSummary {
   navDate: string | null;
   /** 新鲜度状态：fresh/stale/inactive/unavailable/unknown；见后端 nav_data_status。 */
   navStatus: string | null;
+  /** 仅当本条来自持久化快照恢复（上次成功数据）时有值：快照生成时间。 */
+  snapshotAt?: string | null;
   changePct: number | null;
   oneYearReturn: number | null;
   riskLevel: "低" | "中低" | "中" | "中高" | "高" | null;
