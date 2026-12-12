@@ -1204,8 +1204,7 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
             unit = unit[(unit["单位净值"] > 0) & unit["单位净值"].map(math.isfinite)]
         # 与累计净值侧对齐：单位净值侧也按日期去重（保留最后一行）。
         # 此前只有累计侧去重，上游若在单位侧返回重复日期，merge 会把
-        # 同一天放大成多行（nav_store._normalize 本来就有去重，两条
-        # 路径口径不一致）。
+        # 同一天放大成多行，两侧去重口径必须一致。
         unit = unit.drop_duplicates(subset=["净值日期"], keep="last")
 
         cumulative = _call_akshare(
