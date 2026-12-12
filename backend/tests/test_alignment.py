@@ -55,7 +55,7 @@ def test_count_unmatched():
     }
 
 
-def test_align_fund_benchmark_uses_cumulative_nav():
+def test_align_fund_benchmark_uses_total_return_index():
     nav = pd.DataFrame(
         {
             "净值日期": pd.to_datetime(["2024-01-02", "2024-01-03"]),
@@ -70,7 +70,9 @@ def test_align_fund_benchmark_uses_cumulative_nav():
         }
     )
     aligned = alignment.align_fund_benchmark(nav, bench, benchmark_col="close")
-    assert list(aligned["fund"]) == [1.5, 1.65]
+    # 加法口径：日收益 = Δ累计/上一单位 = 0.15/0.9，指数 1.5 -> 1.75；
+    # 累计比值 1.65 会把收益从 16.7% 压到 10%。
+    assert list(aligned["fund"]) == pytest.approx([1.5, 1.75])
     assert list(aligned["benchmark"]) == [3000.0, 3030.0]
 
 

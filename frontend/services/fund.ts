@@ -39,7 +39,7 @@ export interface FundReturns {
 
 export interface FundMetrics {
   maxDrawdown: number; // e.g. -0.182 for -18.2%
-  volatility: number; // e.g. 0.164 for 16.4%
+  volatility: number | null; // e.g. 0.164 for 16.4%；单日样本不足时为 null
   /** 收益序列方差为 0 时夏普无定义 —— 后端返回 null，不得显示成 0。 */
   sharpe: number | null;
   /** 只由真实年化波动率推导；波动率不可用时为 null（不按基金类型猜）。 */

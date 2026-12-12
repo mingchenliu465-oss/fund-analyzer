@@ -18,7 +18,7 @@ def patch_sources(monkeypatch, values, prices):
     nav = pd.DataFrame(
         {
             "净值日期": DATES[: len(values)],
-            "单位净值": [1.0] * len(values),
+            "单位净值": list(values),  # 无分红：指数=累计
             "累计净值": values,
         }
     )
@@ -139,7 +139,7 @@ def test_no_common_days_with_overlapping_ranges(monkeypatch):
     nav = pd.DataFrame(
         {
             "净值日期": [DATES[0], DATES[2]],
-            "单位净值": [1.0, 1.0],
+            "单位净值": [100, 110],
             "累计净值": [100, 121],
         }
     )

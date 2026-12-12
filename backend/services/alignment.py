@@ -56,15 +56,24 @@ def align_fund_benchmark(
     benchmark_col: str,
     benchmark_date_col: str = DATE_COL,
 ) -> pd.DataFrame:
-    """把基金净值帧（净值日期 + 累计净值）与基准帧按日对齐。
+    """把基金净值帧与基准帧按日对齐。
 
-    基金侧固定使用累计净值（收益口径纪律，不接受单位净值替代）。
+    基金侧使用总收益指数（分红再投资口径，见
+    fund_service.total_return_series）；帧已带总收益指数列时
+    直接用（它在完整历史上连乘，子集比值仍正确），否则由
+    单位+累计净值现算。拒绝用单位净值或市价替代。
     返回 DataFrame：索引 date，列 ["fund", "benchmark"]。
     """
-    if "累计净值" not in nav_frame.columns:
+    if "总收益指数" in nav_frame.columns:
+        fund_values = nav_frame["总收益指数"].to_numpy()
+    elif "累计净值" in nav_frame.columns:
+        from services.fund_service import total_return_series
+
+        fund_values = total_return_series(nav_frame).to_numpy()
+    else:
         raise ValueError("基金净值帧缺少累计净值列，拒绝用单位净值替代对齐")
     fund_series = pd.Series(
-        nav_frame["累计净值"].to_numpy(), index=pd.to_datetime(nav_frame[DATE_COL])
+        fund_values, index=pd.to_datetime(nav_frame[DATE_COL])
     )
     bench_series = pd.Series(
         benchmark_frame[benchmark_col].to_numpy(),

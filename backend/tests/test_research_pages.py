@@ -79,11 +79,10 @@ def test_risk_drawdown_tracks_decline_and_recovery_separately(monkeypatch):
         "underwater_days": 28,
         "recovery_status": "recovered",
     }
-    returns = np.array([0.21, 1.1 / 1.21 - 1, 1.2])
-    downside = np.minimum(returns - 0.02 / 252, 0)
-    assert result["metrics"]["downside_deviation"] == pytest.approx(
-        round(float(np.sqrt(np.mean(downside**2)) * np.sqrt(252)), 4)
-    )
+    # 4 个观测跨月稀疏分布：只有 1 个单日收益样本（01-30 -> 02-02），
+    # 其余是跨缺口多日收益，不得当单日样本年化，下行偏差不可用。
+    assert result["metrics"]["downside_deviation"] is None
+    assert result["metrics"]["volatility"] is None
 
 
 def test_unrecovered_drawdown_has_no_fake_recovery_time(monkeypatch):

@@ -321,8 +321,9 @@ def test_inactive_fund_keeps_historical_metrics_but_no_current_nav():
     assert detail.nav_status == fund_service.NAV_STATUS_INACTIVE
     assert detail.nav_date == "2020-12-31"
 
-    # 历史指标：保留真实计算值，且不含任何伪造评分
-    assert detail.metrics.volatility > 0
+    # 历史指标：回撤保留真实计算值；3 个稀疏观测只有 1 个单日
+    # 收益样本，波动率无定义为 None，不拿多日收益凑样本年化。
+    assert detail.metrics.volatility is None
     assert detail.metrics.max_drawdown <= 0
     assert detail.metrics.risk_score is None
 

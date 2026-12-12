@@ -41,7 +41,9 @@ class FundMetrics(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     max_drawdown: float = Field(alias="maxDrawdown")
-    volatility: float
+    # 单日收益样本不足 2 个（净值稀疏/跨缺口剔除后）时波动率
+    # 无定义 -> None，不得用多日收益凑样本年化，也不得写 0。
+    volatility: float | None = None
     # 分母为 0（收益序列方差为 0）时夏普无定义 -> None，不得写成 0。
     sharpe: float | None = None
     # 风险等级只由**真实年化波动率**推导；波动率不可用时为 None。

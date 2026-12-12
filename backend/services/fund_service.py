@@ -1136,19 +1136,67 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         return _cache_empty_nav(code, cache_key, df, "failed", reason)
 
 
-def total_return_series(df: pd.DataFrame) -> pd.Series:
-    """返回一切收益/风险计算必须使用的「总收益基准」序列。
+# 相邻有效净值间隔超过此自然日数，收益是多日累计而非单日：
+# 周末 3 天、短假 4 天；更长（长假或数据缺失）不计入日收益
+# 样本年化。代价是春节长假后首个收益也被排除——宁可少一个
+# 观测，不混口径（与 analysis_service.statistics_audit 一致）。
+MAX_DAILY_GAP_DAYS = 4
 
-    唯一正确基准是 **累计净值**。两个实测反例：
-      * 除息日：单位净值被扣掉分红。161725 用单位净值算出累计收益 -47.17%，
-        用累计净值是 +124.44%（最大回撤 -69.88% vs -36.01%）。
-      * 份额折算：ETF 单位净值会跳空。510300 在 2012-05-11 从 1.007 跳到
-        2.637，单位净值口径总收益 +354.75%，累计净值口径 +101.10%
-        （该日"日增长率 -2.86%"与累计净值一致，证明累计净值才是真实收益）。
 
-    **不接受市价帧**（含 close 但没有累计净值）：二级市场成交价不是基金净值，
-    两者会相对折溢价（510300 实测 市价 4.5820 vs 单位净值 4.5793）。让它们
-    互相顶替，就是把"市场价"包装成"基金收益"。
+def _is_additive_cum_nav(unit: pd.Series, cum: pd.Series) -> bool:
+    """累计净值是否为加法口径（单位净值 + 累计每份分红）。
+
+    东财两种口径并存（2026-12-12 实测）：
+    - 场外/LOF（161725、000001）：累计净值 = 单位净值 + 累计分红，
+      差值 D = 累计-单位 >= 0 且单调不减（只在分红日跳升）；
+      日收益 = Δ累计 / 上一单位，与官方日增长率逐日吻合
+      （中位误差约 0），累计比值中位误差 0.33-0.39 个百分点。
+    - ETF（510300）：累计净值是份额折算调整后的复权尺度
+      （累计 1.834 < 单位 4.064，D 为负且随净值涨跌），
+      日收益 = 累计比值 - 1，加法公式完全对不上。
+    调用方能确定 ETF 身份时应显式传 is_etf；本判定只作身份
+    未知时的兜底，依据是 D 的可观测结构，不是代码前缀猜测。
+    """
+    valid = unit.notna() & cum.notna() & (unit > 0) & (cum > 0)
+    if valid.sum() < 2:
+        return False
+    diff = (cum - unit)[valid]
+    # 净值 4 位小数舍入使 D 日差最多约 ±0.0001，容差取 0.001。
+    return bool((diff >= -0.001).all() and (diff.diff().dropna() >= -0.001).all())
+
+
+def total_return_series(
+    df: pd.DataFrame, is_etf: bool | None = None
+) -> pd.Series:
+    """返回一切收益/风险计算必须使用的「总收益指数」序列。
+
+    口径（证监会《证券投资基金信息披露编报规则》第 1 号第八条）：
+    净值增长率按分红分段连乘——等价于日收益
+    r_t = (单位净值_t + 当日每份分红) / 单位净值_{t-1} - 1 逐日
+    复利，即分红再投资的总回报。直接用累计净值比值是错的：
+    场外累计净值是加法口径（单位 + 累计分红），比值把历史分红
+    塞进分母，收益系统性向零压缩。实测 000001 成立来累计比值
+    +261%，分红再投资口径 +577%；161725 比值 +134%、再投资
+    +154%（2026-12-12 东财数据）。样本：期初单位 1.0/累计 2.0、
+    期末单位 1.1/累计 2.1，真实 +10%，比值只给 +5%。
+
+    实现分两路，指数锚定首个有效累计净值（保持量级、比值即收益）：
+    - 加法口径（场外/LOF）：r_t = Δ累计净值_t / 单位净值_{t-1}
+      （Δ累计 = 单位变化 + 当日分红），逐日连乘成指数。
+    - 复权口径（ETF，累计已含折算调整）：累计净值本身即指数，
+      原样返回。510300 份额折算日单位净值跳空、累计比值与官方
+      日增长率一致，加法公式在该尺度下无意义。
+    is_etf 由调用方按真实名录传入；None 时按累计-单位差值的
+    结构判定（见 _is_additive_cum_nav）。无单位净值列时无法做
+    加法修正，只能返回累计净值本身（旧帧/合成帧兼容）。
+
+    **不接受市价帧**（含 close 但没有累计净值）：二级市场成交价
+    不是基金净值，两者会相对折溢价。让它们互相顶替，就是把
+    "市场价"包装成"基金收益"。
+
+    返回 Series 与 df 同索引；按净值日期升序连乘后映射回原序。
+    无效行（累计/单位缺失或非正）指数为 NaN，下一个有效行与
+    上一个有效行衔接（跨缺口收益由 daily_returns 负责剔除）。
     """
     if df is None or df.empty:
         raise ValueError("净值数据为空，无法确定收益基准")
@@ -1157,10 +1205,64 @@ def total_return_series(df: pd.DataFrame) -> pd.Series:
             "缺少累计净值列，无法计算总收益"
             "（不能用单位净值或二级市场市价替代：除息日/份额折算会被误算为盈亏）"
         )
-    basis = pd.to_numeric(df["累计净值"], errors="coerce")
-    if basis.notna().sum() < 2:
+    cum = pd.to_numeric(df["累计净值"], errors="coerce")
+    if cum.notna().sum() < 2:
         raise ValueError("累计净值数据不足，无法计算总收益")
-    return basis
+    if "单位净值" not in df.columns:
+        return cum
+    unit = pd.to_numeric(df["单位净值"], errors="coerce")
+    additive = (not is_etf) if is_etf is not None else _is_additive_cum_nav(unit, cum)
+    if not additive:
+        return cum
+
+    work = pd.DataFrame({"cum": cum, "unit": unit}, index=df.index)
+    if "净值日期" in df.columns:
+        dates = pd.to_datetime(df["净值日期"], errors="coerce")
+        order = dates.sort_values(kind="stable").index
+        work = work.loc[order]
+    index_values: list[float] = []
+    last_cum: float | None = None
+    last_unit: float | None = None
+    level: float | None = None
+    for cum_value, unit_value in work.itertuples(index=False):
+        valid = (
+            math.isfinite(cum_value) and cum_value > 0
+            and math.isfinite(unit_value) and unit_value > 0
+        )
+        if not valid:
+            index_values.append(float("nan"))
+            continue
+        if level is None:
+            level = float(cum_value)
+        else:
+            # r = Δ累计 / 上一单位净值；1+r <= 0 说明数据自相
+            # 矛盾，指数如实变非正，下游守卫会拒绝出指标。
+            level = level * (1.0 + (cum_value - last_cum) / last_unit)
+        index_values.append(level)
+        last_cum, last_unit = float(cum_value), float(unit_value)
+    result = pd.Series(index_values, index=work.index, dtype=float)
+    return result.reindex(df.index)
+
+
+def daily_returns(
+    basis: pd.Series, dates: pd.Series | pd.DatetimeIndex | None = None
+) -> pd.Series:
+    """总收益指数的单日收益样本，跨缺口的多日收益剔除。
+
+    累计净值缺失行在入口被删除后，相邻行可能是相隔多日的观测：
+    其收益是多日累计，当单日样本按 √252 年化会虚增波动率。
+    样本：每日恒 +1%、中间缺 5 个交易日合并为一步 +5.1%，
+    不剔除时年化波动率算出 19.5%（真实为 0）。
+    间隔 > MAX_DAILY_GAP_DAYS 个自然日的收益剔除；无日期信息
+    时无法判断缺口，按相邻观测处理（调用方应尽量传日期）。
+    """
+    values = pd.to_numeric(basis, errors="coerce").astype(float)
+    returns = values.pct_change(fill_method=None)
+    if dates is not None:
+        parsed = pd.to_datetime(pd.Series(list(dates), index=values.index), errors="coerce")
+        gaps = parsed.diff().dt.days
+        returns = returns.mask(gaps > MAX_DAILY_GAP_DAYS)
+    return returns.dropna()
 
 
 def _etf_sina_symbol(code: str) -> str:
@@ -1374,18 +1476,21 @@ def _parse_date(date_str: str) -> str:
     return date_str[:10]
 
 
-def _returns_from_nav(nav_df: pd.DataFrame) -> FundReturns:
+def _returns_from_nav(
+    nav_df: pd.DataFrame, is_etf: bool | None = None
+) -> FundReturns:
     """基于净值序列计算日/周/月/年收益。
 
-    收益一律以 **累计净值** 为基准（见 `total_return_series`）：单位净值在除息日
-    下跌，用它计算会把分红记成亏损。
+    收益一律以 **总收益指数** 为基准（见 `total_return_series`）：
+    单位净值在除息日下跌，用它计算会把分红记成亏损；累计净值
+    比值又把历史分红塞进分母系统性压缩收益。
 
     净值点不足 2 个时没有可比较的前值，拒绝计算 —— 不返回 0 冒充收益。
     """
     if len(nav_df) < 2:
         raise ValueError("净值数据不足，无法计算收益")
 
-    basis = total_return_series(nav_df)
+    basis = total_return_series(nav_df, is_etf=is_etf)
     dates = nav_df["净值日期"]
     latest = float(basis.iloc[-1])
 
@@ -1398,7 +1503,10 @@ def _returns_from_nav(nav_df: pd.DataFrame) -> FundReturns:
         return (latest - past_nav) / past_nav if past_nav and past_nav > 0 else None
 
     previous = _optional_float(basis.iloc[-2])
-    if previous is None or previous <= 0 or latest <= 0:
+    if (
+        previous is None or previous <= 0
+        or not math.isfinite(latest) or latest <= 0
+    ):
         raise ValueError("净值数据包含无效值，无法计算收益")
     daily = (latest - previous) / previous
     weekly = _pct_for_days(7)
@@ -1408,11 +1516,16 @@ def _returns_from_nav(nav_df: pd.DataFrame) -> FundReturns:
     return FundReturns(daily=daily, weekly=weekly, monthly=monthly, yearly=yearly)
 
 
-def _metrics_from_nav(nav_df: pd.DataFrame, ftype: str) -> FundMetrics:
+def _metrics_from_nav(
+    nav_df: pd.DataFrame, ftype: str, is_etf: bool | None = None
+) -> FundMetrics:
     """基于净值序列计算风险指标。
 
-    波动率/回撤/夏普同样以 **累计净值** 为基准：单位净值的除息跳水会同时虚增
-    波动率和最大回撤（实测 161725 的最大回撤从 -36.01% 被夸大到 -69.88%）。
+    波动率/回撤/夏普同样以 **总收益指数** 为基准（见
+    `total_return_series`）：单位净值的除息跳水会同时虚增波动率
+    和最大回撤，累计净值比值则系统性压缩日收益。日收益样本
+    剔除跨缺口的多日收益（见 `daily_returns`），不把缺失净值
+    合并出的多日涨跌当单日样本年化；回撤仍看完整指数路径。
 
     净值点少于 3 个（即不足 2 个收益率样本）时统计量无定义，直接报错 ——
     绝不返回凭空设定的 volatility=0.02 / beta=0.5 / max_drawdown=0.0。
@@ -1425,15 +1538,17 @@ def _metrics_from_nav(nav_df: pd.DataFrame, ftype: str) -> FundMetrics:
     if len(nav_df) < 3:
         raise ValueError("净值数据不足，无法计算风险指标")
 
-    nav = total_return_series(nav_df).astype(float).values
+    basis = total_return_series(nav_df, is_etf=is_etf).astype(float)
+    nav = basis.values
     if not all(math.isfinite(value) and value > 0 for value in nav):
         raise ValueError("累计净值包含非正或非有限值，无法计算风险指标")
-    returns = nav[1:] / nav[:-1] - 1
-    if len(returns) < 2:
-        raise ValueError("净值数据不足，无法计算波动率")
-
-    # 年化波动率（按 252 个交易日）
-    volatility = float(returns.std() * (252**0.5))
+    dates = nav_df["净值日期"] if "净值日期" in nav_df.columns else None
+    returns = daily_returns(basis, dates).values
+    # 单日样本不足 2 个（净值稀疏或跨缺口剔除后）：波动率/夏普
+    # 无定义，返回 None 而不是拿多日收益凑样本；回撤仍可计算。
+    volatility = (
+        float(returns.std() * (252**0.5)) if len(returns) >= 2 else None
+    )
 
     # 最大回撤
     peak = nav[0]
@@ -1452,7 +1567,7 @@ def _metrics_from_nav(nav_df: pd.DataFrame, ftype: str) -> FundMetrics:
     excess = returns - risk_free_daily
     sharpe = (
         round(float(excess.mean() / excess.std() * (252**0.5)), 2)
-        if excess.std() > 0
+        if len(returns) >= 2 and excess.std() > 0
         else None
     )
 
@@ -1909,7 +2024,7 @@ def _ranking_risk_level(f: FundSummary) -> str | None:
         nav_df = _fetch_nav_history(f.code)
         if len(nav_df) < 3:
             return None
-        level = _metrics_from_nav(nav_df, f.type).risk_level
+        level = _metrics_from_nav(nav_df, f.type, is_etf=_is_etf_code(f.code)).risk_level
     except Exception as exc:
         logger.warning("Rankings risk level failed for %s: %s", f.code, exc)
         return None
@@ -2004,18 +2119,20 @@ def get_by_code(code: str) -> FundDetail:
     nav_as_of = nav_as_of_date.isoformat() if nav_as_of_date else None
     nav_status = nav_data_status(nav_as_of_date)
 
-    # 展示净值用单位净值（用户看到的"净值"就是它）；但涨跌幅必须用累计净值：
-    # 除息日单位净值下跌是分红，不是亏损，用单位净值算会显示一根假阴线。
+    # 展示净值用单位净值（用户看到的"净值"就是它）；但涨跌幅必须用
+    # 总收益指数：除息日单位净值下跌是分红，不是亏损；累计净值
+    # 比值又会把日涨幅系统性压小（见 total_return_series）。
     latest_nav = float(nav_df["单位净值"].iloc[-1])
-    basis = total_return_series(nav_df)
+    is_etf = _is_etf_code(upper)
+    basis = total_return_series(nav_df, is_etf=is_etf)
     basis_latest = float(basis.iloc[-1])
     basis_prev = float(basis.iloc[-2])
     if basis_prev <= 0 or basis_latest <= 0:
         raise ValueError(f"基金 {upper} 的累计净值包含无效值，无法计算涨跌幅")
     change_pct = (basis_latest - basis_prev) / basis_prev * 100
 
-    returns = _returns_from_nav(nav_df)
-    metrics = _metrics_from_nav(nav_df, ftype)
+    returns = _returns_from_nav(nav_df, is_etf=is_etf)
+    metrics = _metrics_from_nav(nav_df, ftype, is_etf=is_etf)
 
     if nav_status == NAV_STATUS_INACTIVE:
         # 该基金长期没有任何新净值（>= 250 个交易日）：判定为已终止/停牌候选。
@@ -2107,7 +2224,7 @@ def get_by_code(code: str) -> FundDetail:
             items=nav_df,
             default_source=_NAV_SOURCE,
             as_of=nav_as_of,
-            note="收益、回撤与波动率按累计净值计算；数据截至为净值观测日，不是抓取时间。",
+            note="收益、回撤与波动率按分红再投资的总收益指数计算；数据截至为净值观测日，不是抓取时间。",
         ),
         _provenance_item(
             "holdings",

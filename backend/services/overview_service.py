@@ -29,10 +29,18 @@ FUND_SOURCE = "东方财富基金历史净值（经 akshare 获取）"
 BENCHMARK_SOURCE = "指数历史行情（经 akshare 获取）"
 
 
-def clean_nav(raw: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
-    """清洗研究用累计净值；拒绝单位净值或 ETF 市价替代。"""
+def clean_nav(
+    raw: pd.DataFrame, is_etf: bool | None = None
+) -> tuple[pd.DataFrame, int, int]:
+    """清洗研究用净值并生成总收益指数列。
+
+    保留单位净值（加法口径累计净值修正需要它，见
+    fund_service.total_return_series）；拒绝用单位净值或 ETF
+    市价替代累计净值。返回列：净值日期/单位净值(若有)/累计净值/
+    总收益指数。收益与风险一律用总收益指数，不用累计净值比值。
+    """
     if raw is None or raw.empty or "累计净值" not in raw.columns:
-        return pd.DataFrame(columns=["净值日期", "累计净值"]), 0, 0
+        return pd.DataFrame(columns=["净值日期", "累计净值", "总收益指数"]), 0, 0
 
     frame = raw.copy()
     dates = pd.to_datetime(frame["净值日期"], errors="coerce")
@@ -54,7 +62,20 @@ def clean_nav(raw: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
         .sort_values("净值日期")
         .reset_index(drop=True)
     )
-    return frame[["净值日期", "累计净值"]], duplicates, invalid
+    columns = ["净值日期"]
+    if "单位净值" in frame.columns:
+        frame["单位净值"] = pd.to_numeric(frame["单位净值"], errors="coerce")
+        columns.append("单位净值")
+    columns.append("累计净值")
+    frame = frame[columns]
+    # 总收益指数在完整清洗历史上连乘（不是区间切片上）：区间
+    # 内任意两点的指数比值即该段分红再投资收益，切片不丢口径。
+    frame["总收益指数"] = (
+        fund_service.total_return_series(frame, is_etf=is_etf).astype(float)
+        if len(frame) >= 2
+        else frame["累计净值"].astype(float)
+    )
+    return frame, duplicates, invalid
 
 
 def _empty_metrics() -> dict:
@@ -78,7 +99,8 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
     code = code.strip().upper()
     today = as_of or datetime.now().date()
     raw = fund_service.nav_history(code)
-    cleaned, duplicate_dates, invalid_records = clean_nav(raw)
+    is_etf = fund_service._is_etf_code(code)
+    cleaned, duplicate_dates, invalid_records = clean_nav(raw, is_etf=is_etf)
     cleaned = cleaned[cleaned["净值日期"] < pd.Timestamp(today + timedelta(days=1))]
 
     cutoff = None
@@ -91,11 +113,11 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
     metrics = _empty_metrics()
     # 基金自身区间收益使用 data_start 至 data_end，不受基准覆盖范围影响。
     if sample_count >= 2:
-        nav = selected["累计净值"].astype(float)
+        nav = selected["总收益指数"].astype(float)
         metrics["period_return"] = round(float(nav.iloc[-1] / nav.iloc[0] - 1), 4)
     if sample_count >= 3:
         # 唯一的波动率、最大回撤、Sharpe 实现；本服务不重复定义金融公式。
-        calculated = fund_service._metrics_from_nav(selected, "")
+        calculated = fund_service._metrics_from_nav(selected, "", is_etf=is_etf)
         metrics.update(
             volatility=calculated.volatility,
             max_drawdown=calculated.max_drawdown,
@@ -159,7 +181,7 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
 
     if sample_count and not benchmark_frame.empty:
         fund_series = pd.Series(
-            selected["累计净值"].to_numpy(), index=pd.to_datetime(selected["净值日期"])
+            selected["总收益指数"].to_numpy(), index=pd.to_datetime(selected["净值日期"])
         )
         benchmark_series = pd.Series(
             benchmark_frame["close"].to_numpy(),
@@ -200,11 +222,11 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
 
     # 基准不可用时仍展示基金真实曲线，但不补造任何基准点。
     if sample_count >= 2 and not curve:
-        base = float(selected["累计净值"].iloc[0])
+        base = float(selected["总收益指数"].iloc[0])
         curve = [
             {
                 "date": row["净值日期"].date().isoformat(),
-                "fund": round(float(row["累计净值"] / base), 6),
+                "fund": round(float(row["总收益指数"] / base), 6),
                 "benchmark": None,
             }
             for _, row in selected.iterrows()

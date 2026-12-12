@@ -21,6 +21,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
+import pandas as pd
+
 from database import get_connection
 from models.portfolio import DripCreate, HoldingCreate, HoldingItem, PortfolioSummary, SellRequest
 from services import fund_service
@@ -918,7 +920,12 @@ def _nav_change_detail_impl(code: str) -> tuple[dict[str, Any] | None, str]:
         df = fund_service._fetch_nav_history(code)
         if df is None or df.empty or len(df) < 2:
             return None, "missing"
-        basis = fund_service.total_return_series(df)
+        # 这里需要累计净值**水平值**本身（加法口径 Δ累计/上一单位、
+        # ETF 比值口径分别处理），不能用 total_return_series 的
+        # 总收益指数替代——指数已连乘分红再投资，水平含义不同。
+        if "累计净值" not in df.columns:
+            return None, "missing"
+        basis = pd.to_numeric(df["累计净值"], errors="coerce")
         rows: list[tuple[date, float, float, float | None]] = []
         for (_, row), cum in zip(df.iterrows(), basis):
             obs = fund_service._to_date(row.get("净值日期"))

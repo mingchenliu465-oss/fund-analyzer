@@ -34,24 +34,31 @@ def _long_frame(years=8):
 
 
 # ---------------------------------------------------------------------------
-# 口径回归：除息日单位净值跳水时，引擎必须按累计净值算（161725 教训的构造版）
+# 口径回归：除息日单位净值跳水时，引擎必须按总收益指数算（161725 教训的构造版）
 # ---------------------------------------------------------------------------
 
-def test_engine_uses_cumulative_nav_not_unit_nav():
+def test_engine_uses_total_return_index_not_unit_nav():
     idx = pd.bdate_range("2018-01-02", periods=8 * 250)
     import numpy as np
 
     t = np.arange(len(idx))
     cumulative = 1.0 + t * (1.2 / len(idx))  # 累计净值 8 年线性涨到 2.2
     unit = cumulative.copy()
-    unit[len(idx) // 2 :] *= 0.8  # 中途一次"分红除息"：单位净值从此低 20%
+    # 中途一次分红除息：每份分红 = 当时累计净值的 20%，此后
+    # 单位净值 = 累计净值 - 累计分红（加法口径，差值恒定）。
+    dividend = 0.2 * cumulative[len(idx) // 2]
+    unit[len(idx) // 2 :] -= dividend
     frame = _frame(idx, list(cumulative), list(unit))
     report = run_backtest(frame, "TEST01")
     assert report["status"] == "ok"
     combo = report["combos"][0]
-    # 样本外段基准收益的手算（累计口径）：(1-申购费) * 期末/期初 - 1
+    # 样本外段基准收益手算（分红再投资口径）：日收益逐日连乘，
+    # r_t = Δ累计净值 / 上一单位净值，独立于引擎实现复算。
     eval_start = 250
-    expected_benchmark = (1 - 0.0015) * cumulative[-1] / cumulative[eval_start] - 1
+    wealth = 1.0
+    for i in range(eval_start + 1, len(idx)):
+        wealth *= 1.0 + (cumulative[i] - cumulative[i - 1]) / unit[i - 1]
+    expected_benchmark = (1 - 0.0015) * wealth - 1
     assert combo["benchmark_return"] == pytest.approx(expected_benchmark, abs=1e-6)
     # 若误用单位净值，基准收益会低约 20%，与期望值差距必须显著（防测试空转）
     unit_expected = (1 - 0.0015) * unit[-1] / unit[eval_start] - 1

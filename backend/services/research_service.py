@@ -1,6 +1,8 @@
 """Performance 与 Risk 的共享研究计算。
 
-所有收益序列来自真实累计净值；风险指标继续复用 overview 中的既有指标实现。
+所有收益序列来自总收益指数（分红再投资口径，见
+fund_service.total_return_series）；风险指标继续复用 overview
+中的既有指标实现。日收益样本剔除跨缺口的多日收益。
 """
 from __future__ import annotations
 
@@ -29,13 +31,22 @@ def select_nav(
 ) -> tuple[pd.DataFrame, pd.DataFrame, int, int]:
     """返回所选区间、完整清洗历史及质量计数。"""
     raw = fund_service.nav_history(code)
-    cleaned, duplicates, invalid = overview_service.clean_nav(raw)
+    cleaned, duplicates, invalid = overview_service.clean_nav(
+        raw, is_etf=fund_service._is_etf_code(code)
+    )
     today = as_of or datetime.now().date()
     cleaned = cleaned[cleaned["净值日期"] < pd.Timestamp(today + timedelta(days=1))]
     if period == ResearchPeriod.ALL:
         return cleaned.copy(), cleaned, duplicates, invalid
     cutoff = pd.Timestamp(today - timedelta(days=overview_service.PERIOD_DAYS[period]))
     return cleaned[cleaned["净值日期"] >= cutoff].reset_index(drop=True), cleaned, duplicates, invalid
+
+
+def _basis_values(frame: pd.DataFrame) -> pd.Series:
+    """总收益指数列；直接传入的旧帧无此列时由单位+累计现算。"""
+    if "总收益指数" in frame.columns:
+        return pd.to_numeric(frame["总收益指数"], errors="coerce")
+    return fund_service.total_return_series(frame)
 
 
 def annualized_return(frame: pd.DataFrame) -> float | None:
@@ -45,7 +56,7 @@ def annualized_return(frame: pd.DataFrame) -> float | None:
     days = int((frame["净值日期"].iloc[-1] - frame["净值日期"].iloc[0]).days)
     if days <= 0:
         return None
-    nav = pd.to_numeric(frame["累计净值"], errors="coerce").astype(float).to_numpy()
+    nav = _basis_values(frame).astype(float).to_numpy()
     if not np.isfinite(nav).all():
         return None
     first, last = float(nav[0]), float(nav[-1])
@@ -62,6 +73,7 @@ def _calendar_returns(frame: pd.DataFrame, frequency: str, as_of: date) -> list[
     if len(frame) < 2:
         return []
     work = frame.copy().reset_index(drop=True)
+    work["总收益指数"] = _basis_values(work).to_numpy()
     work["group"] = work["净值日期"].dt.strftime("%Y" if frequency == "year" else "%Y-%m")
     groups = list(work.groupby("group", sort=True))
     results: list[dict] = []
@@ -69,10 +81,10 @@ def _calendar_returns(frame: pd.DataFrame, frequency: str, as_of: date) -> list[
     for label, group in groups:
         first = group.iloc[0]
         last = group.iloc[-1]
-        base = previous_last if previous_last is not None else float(first["累计净值"])
+        base = previous_last if previous_last is not None else float(first["总收益指数"])
         value = None
         if base > 0 and (previous_last is not None or len(group) >= 2):
-            value = round(float(float(last["累计净值"]) / base - 1), 4)
+            value = round(float(float(last["总收益指数"]) / base - 1), 4)
         is_current = (
             int(label[:4]) == as_of.year
             if frequency == "year"
@@ -88,7 +100,7 @@ def _calendar_returns(frame: pd.DataFrame, frequency: str, as_of: date) -> list[
                 "is_partial": previous_last is None or is_current,
             }
         )
-        previous_last = float(last["累计净值"])
+        previous_last = float(last["总收益指数"])
     return results
 
 
@@ -157,7 +169,7 @@ def performance(code: str, period: ResearchPeriod, as_of: date | None = None) ->
         "benchmark_source": benchmark["source"],
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "definitions": [
-            "基金自身区间累计收益 = 所选区间末累计净值 / 所选区间初累计净值 - 1，起止日为 dataStart 和 dataEnd。",
+            "基金自身区间累计收益 = 所选区间末总收益指数 / 所选区间初总收益指数 - 1（分红再投资口径），起止日为 dataStart 和 dataEnd。",
             "年化收益按基金自身区间首末真实日期做几何年化，365.25 天为一年；短区间年化不代表全年实际收益。",
             "共同区间为基金与沪深300参考基准对齐后的首末共同交易日（commonStartDate 至 commonEndDate），共同交易日不足两日时不计算可比收益。",
             "超额收益 = 共同区间基金收益 - 共同区间沪深300参考基准收益，两者使用完全相同的起止日，相减后舍入，不是基金合同基准超额。",
@@ -166,12 +178,20 @@ def performance(code: str, period: ResearchPeriod, as_of: date | None = None) ->
     }
 
 
-def downside_deviation(nav: pd.Series) -> float | None:
-    """下行偏差：负超额收益对全部收益样本取均方，252 日年化。"""
-    values = pd.to_numeric(nav, errors="coerce").astype(float).to_numpy()
+def downside_deviation(
+    nav: pd.Series, dates: pd.Series | None = None
+) -> float | None:
+    """下行偏差：负超额收益对全部单日收益样本取均方，252 日年化。
+
+    跨缺口的多日收益剔除（见 fund_service.daily_returns），
+    不把缺失净值合并出的多日跌幅当单日下行样本年化。
+    """
+    values = pd.to_numeric(nav, errors="coerce").astype(float)
     if len(values) < 3 or not np.isfinite(values).all() or np.any(values <= 0):
         return None
-    returns = values[1:] / values[:-1] - 1
+    returns = fund_service.daily_returns(values, dates).to_numpy()
+    if len(returns) < 2:
+        return None
     downside = np.minimum(returns - RISK_FREE_DAILY, 0)
     return round(float(np.sqrt(np.mean(np.square(downside))) * np.sqrt(252)), 4)
 
@@ -189,7 +209,7 @@ def _drawdown_details(frame: pd.DataFrame) -> dict:
     if len(frame) < 2:
         return empty
     dates = pd.to_datetime(frame["净值日期"]).reset_index(drop=True)
-    nav = pd.to_numeric(frame["累计净值"], errors="coerce").reset_index(drop=True)
+    nav = _basis_values(frame).reset_index(drop=True)
     running_peak = nav.cummax()
     drawdown = nav / running_peak - 1
     trough_position = int(drawdown.idxmin())
@@ -240,11 +260,17 @@ def _drawdown_curve(curve: list[dict]) -> list[dict]:
     return points
 
 
-def _series_risk(values: list[float]) -> dict:
+def _series_risk(values: list[float], dates: list[str] | None = None) -> dict:
     array = np.asarray(values, dtype=float)
     if len(array) < 3 or not np.isfinite(array).all() or np.any(array <= 0):
         return {"volatility": None, "max_drawdown": None, "sharpe": None, "downside_deviation": None}
-    returns = array[1:] / array[:-1] - 1
+    # 共同交易日对齐后相邻点可能跨缺口（基金缺净值的日子基准
+    # 点被剔除），多日收益不计入单日波动样本。
+    returns = fund_service.daily_returns(
+        pd.Series(array), pd.Series(dates) if dates else None
+    ).to_numpy()
+    if len(returns) < 2:
+        return {"volatility": None, "max_drawdown": None, "sharpe": None, "downside_deviation": None}
     excess = returns - RISK_FREE_DAILY
     drawdown = array / np.maximum.accumulate(array) - 1
     downside = np.minimum(excess, 0)
@@ -264,10 +290,13 @@ def risk(code: str, period: ResearchPeriod, as_of: date | None = None) -> dict:
     today = as_of or datetime.now().date()
     base = overview_service.overview(code, period, today)
     selected, _, _, _ = select_nav(code, period, today)
-    benchmark_values = [
-        float(point["benchmark"]) for point in base["curve"] if point.get("benchmark") is not None
+    benchmark_points = [
+        point for point in base["curve"] if point.get("benchmark") is not None
     ]
-    benchmark_metrics = _series_risk(benchmark_values)
+    benchmark_metrics = _series_risk(
+        [float(point["benchmark"]) for point in benchmark_points],
+        [point["date"] for point in benchmark_points],
+    )
 
     changes = []
     for item_period in ALL_PERIODS:
@@ -282,7 +311,7 @@ def risk(code: str, period: ResearchPeriod, as_of: date | None = None) -> dict:
                 "max_drawdown": item["metrics"]["max_drawdown"],
                 "sharpe": item["metrics"]["sharpe"],
                 "downside_deviation": (
-                    downside_deviation(item_selected["累计净值"]) if len(item_selected) else None
+                    downside_deviation(item_selected["总收益指数"], item_selected["净值日期"]) if len(item_selected) else None
                 ),
             }
         )
@@ -292,7 +321,7 @@ def risk(code: str, period: ResearchPeriod, as_of: date | None = None) -> dict:
         "name": base["name"],
         "period": period.value,
         "metric_status": base["metric_status"],
-        "metrics": {**base["metrics"], "downside_deviation": downside_deviation(selected["累计净值"]) if len(selected) else None},
+        "metrics": {**base["metrics"], "downside_deviation": downside_deviation(selected["总收益指数"], selected["净值日期"]) if len(selected) else None},
         "benchmark_metrics": benchmark_metrics,
         "drawdown": _drawdown_details(selected),
         "drawdown_curve": _drawdown_curve(base["curve"]),
@@ -304,7 +333,7 @@ def risk(code: str, period: ResearchPeriod, as_of: date | None = None) -> dict:
         "benchmark_source": base["benchmark"]["source"],
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "definitions": [
-            "波动率 = 累计净值日收益率总体标准差 × √252。",
+            "波动率 = 总收益指数单日收益率总体标准差 × √252；相邻净值间隔超过 4 个自然日的多日收益不计入单日样本。",
             "Sharpe 使用年化 2% 无风险利率，先折算为日利率，再按 252 个交易日年化。",
             "下行风险仅惩罚低于日无风险利率的收益，但对全部收益样本取均方后年化。",
             "最大回撤是净值相对历史峰值的最大跌幅；回撤持续与恢复时间是不同概念。",

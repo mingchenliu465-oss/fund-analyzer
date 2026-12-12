@@ -38,7 +38,7 @@ interface CompareFund {
   id: string;
   code: string;
   detail: FundDetail | null;
-  /** 累计净值历史（归一化口径）。不用 K 线：开放基金无真实 OHLC，K 线接口返回空。 */
+  /** 总收益指数历史（归一化口径）。不用 K 线：开放基金无真实 OHLC，K 线接口返回空。 */
   navHistory: NavPoint[];
   loading: boolean;
   error: string | null;
@@ -346,7 +346,7 @@ export default function ComparePage() {
           <div className="mb-4">
             <h3 className="text-base font-semibold tracking-tight">收益走势对比</h3>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              累计净值归一化（分红已计入，不会画出假下跌）：所有基金共用同一基准日
+              总收益指数归一化（分红再投资计入，不会画出假下跌）：所有基金共用同一基准日
               {chart.commonStart ? ` ${chart.commonStart} ` : " "}
               （该日各基金均有真实净值观测）并以该日为 0%，纵轴为相对基准日的累计涨跌；
               ETF 亦按净值口径，不用场内市价。缺失交易日以直线连接相邻真实观测点，不补造数据。

@@ -18,8 +18,9 @@
   下一交易日净值成交；仅在报告里标注偏差而不改口径，数字本身
   仍然偏，标注不能替代修正。卖出到期日买入时已定、基准买入日
   预先固定，两者都可在截止前下单按当日净值成交，无此偏差。
-- 收益一律走累计净值（经 fund_service.total_return_series 把关）：单位净值
-  在除息日会被扣掉分红，用它回测等于把分红误算成亏损。
+- 收益一律走总收益指数（经 fund_service.total_return_series 把关，
+  分红再投资口径）：单位净值在除息日会被扣掉分红，用它回测等于
+  把分红误算成亏损；累计净值比值又系统性压缩分红基金的收益。
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 from dateutil.relativedelta import relativedelta
 
-from services.fund_service import total_return_series
+from services.fund_service import _is_etf_code, daily_returns, total_return_series
 
 # ---- 产品预设（不开放任意参数扫描，这是防数据窥探的产品决策） ----
 PRESET_THRESHOLDS: tuple[float, ...] = (0.10, 0.15, 0.20)
@@ -196,7 +197,10 @@ def _max_drawdown(equity: pd.Series) -> float:
 
 
 def _annualized_volatility(equity: pd.Series) -> float | None:
-    returns = equity.pct_change().dropna()
+    # 跨缺口的多日权益变化不计入单日样本年化（缺失净值行合并
+    # 出的多日涨跌当单日会虚增波动率）。
+    dates = equity.index if isinstance(equity.index, pd.DatetimeIndex) else None
+    returns = daily_returns(equity, dates)
     if len(returns) < 20:
         return None
     return float(returns.std(ddof=1) * math.sqrt(252))
@@ -216,7 +220,10 @@ def _yearly_table(strategy: pd.Series, benchmark: pd.Series) -> list[dict]:
         s_end, b_end = float(s_year.iloc[-1]), float(b_year.iloc[-1])
         s_ret = s_end / prev_s - 1.0
         b_ret = b_end / prev_b - 1.0
-        s_curve = pd.concat([pd.Series([prev_s]), s_year.reset_index(drop=True)])
+        s_curve = pd.concat([
+            pd.Series([prev_s], index=[s_year.index[0] - pd.Timedelta(days=1)]),
+            s_year,
+        ])
         rows.append(
             {
                 "year": int(year),
@@ -257,14 +264,26 @@ def _conclusion(
     )
 
 
-def _clean_nav(nav_frame: pd.DataFrame) -> tuple[pd.Series, int]:
-    """提取有限且为正的升序累计净值 Series，并统计被剔除的无效条数。"""
-    basis = total_return_series(nav_frame)  # 无累计净值列直接抛错，绝不回退单位净值
-    dates = pd.to_datetime(nav_frame["净值日期"])
-    series = pd.Series(basis.to_numpy(dtype=float), index=dates)
-    series = series[~series.index.duplicated(keep="last")].sort_index()
+def _clean_nav(
+    nav_frame: pd.DataFrame, is_etf: bool | None = None
+) -> tuple[pd.Series, int]:
+    """提取有限且为正的升序总收益指数 Series，并统计被剔除的无效条数。
+
+    先按日期排序去重再连乘总收益指数：指数是逐日复利，顺序
+    错了整条曲线都错。无累计净值列直接抛错，绝不回退单位净值。
+    """
+    frame = nav_frame.copy()
+    frame["净值日期"] = pd.to_datetime(frame["净值日期"], errors="coerce")
+    frame = frame.dropna(subset=["净值日期"])
+    frame = (
+        frame.drop_duplicates(subset=["净值日期"], keep="last")
+        .sort_values("净值日期")
+        .reset_index(drop=True)
+    )
+    basis = total_return_series(frame, is_etf=is_etf)
+    series = pd.Series(basis.to_numpy(dtype=float), index=frame["净值日期"])
     valid = series[(series > 0) & (series < math.inf)]
-    dropped = int(len(series) - len(valid))
+    dropped = int(len(nav_frame) - len(valid))
     return valid, dropped
 
 
@@ -277,9 +296,9 @@ def run_backtest(
 ) -> dict:
     """对单只基金跑全部 6 种预设组合，返回结构化报告 dict（可直接 JSON 序列化）。"""
     fees = fees or FeeModel()
-    nav, dropped = _clean_nav(nav_frame)
+    nav, dropped = _clean_nav(nav_frame, is_etf=_is_etf_code(code))
     disclosures = [
-        f"收益口径：全程使用累计净值。单位净值在除息日会被扣掉分红，用它计算收益等于把分红误算成亏损。",
+        "收益口径：全程使用分红再投资的总收益指数。单位净值在除息日会被扣掉分红，用它计算收益等于把分红误算成亏损；累计净值比值会系统性压缩分红基金的收益。",
         f"参数纪律：只使用产品预设的 {len(PRESET_THRESHOLDS)} 档阈值 × {len(PRESET_HOLD_MONTHS)} 档持有期"
         f" = {len(PRESET_THRESHOLDS) * len(PRESET_HOLD_MONTHS)} 种组合，从不用本基金数据拟合挑选，6 种结果全部列示。",
         f"样本外：前 {warmup_days} 个交易日为预热段（供回撤窗口取历史高点），不进入任何结论指标；结论只认其后的样本外评估段。",
@@ -343,7 +362,13 @@ def run_backtest(
                 eval_start_idx=eval_start_idx,
             )
             total = float(equity.iloc[-1] / INITIAL_CASH - 1.0)
-            risk_curve = pd.concat([pd.Series([INITIAL_CASH]), equity], ignore_index=True)
+            risk_curve = pd.concat([
+                pd.Series(
+                    [INITIAL_CASH],
+                    index=[equity.index[0] - pd.Timedelta(days=1)],
+                ),
+                equity,
+            ])
             yearly = _yearly_table(equity, benchmark_equity)
             completed = [t for t in trades if t.sell_date is not None]
             conclusion, reason = _conclusion(

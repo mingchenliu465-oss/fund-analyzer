@@ -180,12 +180,14 @@ def compute_history_frequency(nav: pd.Series) -> dict:
 def run_history_frequency(nav_frame: pd.DataFrame, code: str, name: str = "") -> dict:
     """对单只基金跑滚动历史频率，返回结构化报告 dict（可直接 JSON 序列化）。
 
-    净值清洗复用回测引擎的 _clean_nav（累计净值口径、丢弃缺失/非正行、
+    净值清洗复用回测引擎的 _clean_nav（总收益指数口径、丢弃缺失/非正行、
     绝不回退单位净值）；证据纪律见模块 docstring。
     """
-    nav, dropped = _clean_nav(nav_frame)
+    from services.fund_service import _is_etf_code
+
+    nav, dropped = _clean_nav(nav_frame, is_etf=_is_etf_code(code))
     disclosures = [
-        "口径：全程使用累计净值。单位净值在除息日会被扣掉分红，用它计算收益等于把分红误算成亏损。",
+        "口径：全程使用分红再投资的总收益指数。单位净值在除息日会被扣掉分红，用它计算收益等于把分红误算成亏损；累计净值比值会系统性压缩分红基金的收益。",
         "这是什么：下面所有数字都是对已经发生过的历史的计数——在每一个历史交易日站上去看，之后 6/12 个月里发生了什么。它们只描述过去，不对未来做任何判断。",
         "重叠起点警告：起点是每个交易日，相邻窗口重叠 251 天，n 是滚动起点数、不是独立样本数；并列的不重叠 12 个月 block 数才是可比的独立段数，不得用滚动 n 暗示证据强度。",
         "期限换算：6 个月 = 126 个交易日、12 个月 = 252 个交易日、24 个月 = 504 个交易日，是交易日近似，不是自然月精确换算。",

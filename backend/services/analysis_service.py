@@ -123,7 +123,10 @@ def statistics_audit(
             notes=["选定周期内没有可用累计净值数据。"],
         )
 
-    basis = pd.to_numeric(fund_service.total_return_series(frame), errors="coerce")
+    basis = pd.to_numeric(
+        fund_service.total_return_series(frame, is_etf=fund_service._is_etf_code(upper)),
+        errors="coerce",
+    )
     duplicate_dates = int(frame["净值日期"].duplicated().sum())
     # inf 同样是无效净值：只查 <=0 会让 inf 进入收益样本并把状态报成 available。
     non_positive_navs = int((basis.isna() | (basis <= 0) | ~np.isfinite(basis)).sum())
@@ -178,7 +181,7 @@ def statistics_audit(
 
     returns_array = returns.to_numpy(dtype=float)
     notes = [
-        "收益、异常标记和波动率均以累计净值为基准，收益不等同于分红再投资的精确总回报。",
+        "收益、异常标记和波动率均以分红再投资的总收益指数为基准。",
         "异常点仅提示复核，未被删除或修正。",
         "波动率区间使用循环区块 Bootstrap（固定种子 RNG 独立抽取区块起点），置信水平为 95%，结果可复现。",
     ]
@@ -239,8 +242,11 @@ def drawdown(code: str, period: NavPeriod = NavPeriod.ONE_YEAR) -> list[Drawdown
 
     df = df.sort_values("净值日期").reset_index(drop=True)
     df["净值日期"] = pd.to_datetime(df["净值日期"])
-    # 回撤必须基于累计净值：单位净值在除息日跳水是分红，不是回撤。
-    df["收益基准"] = fund_service.total_return_series(df).astype(float)
+    # 回撤必须基于总收益指数：单位净值在除息日跳水是分红，不是
+    # 回撤；累计净值比值又会系统性压缩回撤幅度。
+    df["收益基准"] = fund_service.total_return_series(
+        df, is_etf=fund_service._is_etf_code(upper)
+    ).astype(float)
 
     # 按 period 聚合：取每个桶内的最大回撤（最负值）
     if period in (NavPeriod.ONE_YEAR, NavPeriod.THREE_YEAR, NavPeriod.MONTHLY, NavPeriod.YEARLY):
@@ -547,7 +553,7 @@ def commentary(code: str) -> AICommentary:
     ret_1y = fund.one_year_return
     m = fund.metrics
     dd_str = f"{m.max_drawdown * 100:.1f}%"
-    vol_str = f"{m.volatility * 100:.1f}%"
+    vol_str = f"{m.volatility * 100:.1f}%" if m.volatility is not None else None
     # 收益序列方差为 0 时夏普无定义（后端返回 None）。不得格式化成 "0.00"，
     # 也不得直接 f-string 格式化（会对 None 抛 TypeError）。
     sharpe_str = f"{m.sharpe:.2f}" if m.sharpe is not None else None
@@ -583,7 +589,9 @@ def commentary(code: str) -> AICommentary:
     else:
         risks.append(f"最大回撤 {dd_str}")
 
-    if m.volatility > 0.25:
+    if m.volatility is None:
+        risks.append("年化波动率数据不足，暂无法计算")
+    elif m.volatility > 0.25:
         risks.append(f"年化波动率 {vol_str}，波动较高")
     elif m.volatility > 0.10:
         risks.append(f"年化波动率 {vol_str}，波动适中")

@@ -163,10 +163,15 @@ def get_fund_nav_history(
         # （条目 3 的 Bug B：短周期内仅 1 个观测日的基金可达此路径）。
         return []
 
-    # nav 按单位净值展示（用户理解的"净值"就是它）；normalized 是业绩曲线，
-    # 必须用累计净值，否则每次分红都会在曲线上画出一段不存在的下跌。
+    # nav 按单位净值展示（用户理解的"净值"就是它）；normalized 是业绩
+    # 曲线，必须用总收益指数，否则每次分红都会画出不存在的下跌，
+    # 累计净值比值又会把分红基金的涨幅系统性压小。
+    # 注意：指数在所选周期切片上连乘，normalized 以周期首日为 1，
+    # 段内比值即分红再投资收益，口径自洽。
     try:
-        basis = fund_service.total_return_series(df).astype(float).values
+        basis = fund_service.total_return_series(
+            df, is_etf=fund_service._is_etf_code(code.strip().upper())
+        ).astype(float).values
     except ValueError as exc:
         # 累计净值缺失/不足是数据不可用，诚实 503，不冒成 500 或空图。
         raise HTTPException(status_code=503, detail=str(exc)) from exc

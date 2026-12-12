@@ -18,7 +18,9 @@ AS_OF = date(2026, 3, 1)
 def nav_frame(values, dates=None, include_cumulative=True):
     dates = dates or ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07"]
     dates = dates[: len(values)]
-    frame = pd.DataFrame({"净值日期": dates, "单位净值": [0.8] * len(values)})
+    # 单位净值 = 累计净值（无分红）：总收益指数与累计净值一致，
+    # 本文件测区间/对齐口径，分红修正由 test_total_return_caliber 覆盖。
+    frame = pd.DataFrame({"净值日期": dates, "单位净值": list(values)})
     if include_cumulative:
         frame["累计净值"] = values
     return frame
@@ -45,7 +47,7 @@ def patch_sources(monkeypatch, nav, benchmark=None):
     )
 
 
-def test_metrics_use_selected_cumulative_nav_not_unit_nav(monkeypatch):
+def test_metrics_use_selected_total_return_index(monkeypatch):
     patch_sources(monkeypatch, nav_frame([1.0, 1.1, 0.99, 1.188]))
 
     result = overview_service.overview("161725", ResearchPeriod.ALL, AS_OF)

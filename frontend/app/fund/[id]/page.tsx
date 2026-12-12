@@ -707,7 +707,7 @@ export default function FundDetailPage() {
                   <div>
                     <h3 className="text-sm font-semibold">数据质量与统计区间</h3>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      基于累计净值；极端收益只提示复核，不会修改历史数据。
+                      基于总收益指数；极端收益只提示复核，不会修改历史数据。
                     </p>
                   </div>
                   <Badge variant={statisticsAudit.status === "review" ? "warning" : statisticsAudit.status === "available" ? "positive" : "outline"}>
