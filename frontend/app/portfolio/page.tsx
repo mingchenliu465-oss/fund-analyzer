@@ -92,6 +92,9 @@ export default function PortfolioPage() {
     day_of_week: 1,
     fee: 0,
   });
+  const [dripResult, setDripResult] = useState<
+    Pick<Awaited<ReturnType<typeof autoDrip>>, "created" | "skipped"> | null
+  >(null);
 
   // 页面级错误（区分“加载失败”与“暂无持仓”）与操作反馈
   const [error, setError] = useState<string | null>(null);
@@ -241,8 +244,9 @@ export default function PortfolioPage() {
     }
     setSubmitting(true);
     setNotice(null);
+    setDripResult(null);
     try {
-      const res = await autoDrip({
+      const { created, skipped } = await autoDrip({
         fund_code: form.fund_code,
         fund_name: form.fund_name,
         fund_type: form.fund_type,
@@ -256,15 +260,18 @@ export default function PortfolioPage() {
           drip.frequency === "monthly" ? "月" : drip.frequency === "weekly" ? "周" : "日"
         }`,
       });
-      if (res.created > 0) {
+      setDripResult({ created, skipped });
+      if (created > 0) {
         setNotice({
           type: "success",
-          text: `定投已生成 ${res.created} 条持仓记录`,
+          text: `定投已生成 ${created} 条持仓记录，跳过 ${skipped.length} 条（明细见下方）`,
         });
       } else {
         setNotice({
           type: "error",
-          text: res.skipped?.[0]?.reason ?? "定投未能生成记录，请检查日期范围",
+          text: skipped.length > 0
+            ? `未新建记录，跳过 ${skipped.length} 条（明细见下方）`
+            : "未新建记录，跳过 0 条，请检查日期范围",
         });
       }
       resetForm();
@@ -429,6 +436,30 @@ export default function PortfolioPage() {
         >
           {notice.text}
         </div>
+      )}
+
+      {dripResult && (
+        <section className="mb-6 rounded-2xl border border-border px-4 py-3 text-sm">
+          <div className="flex items-start justify-between gap-4">
+            <h2 className="font-semibold">
+              定投生成结果：新建 {dripResult.created} 条，跳过 {dripResult.skipped.length} 条
+            </h2>
+            <button
+              type="button"
+              onClick={() => setDripResult(null)}
+              className="shrink-0 text-muted-foreground hover:text-foreground hover:underline"
+            >
+              关闭
+            </button>
+          </div>
+          {dripResult.skipped.length > 0 && (
+            <ul className="mt-2 max-h-64 space-y-1 overflow-y-auto">
+              {dripResult.skipped.map(({ date, reason }, index) => (
+                <li key={`${date}-${index}`} className="whitespace-pre-wrap break-words">{date} — {reason}</li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
 
       {/* Header */}

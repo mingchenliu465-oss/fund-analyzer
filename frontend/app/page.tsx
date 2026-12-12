@@ -113,6 +113,41 @@ const MARKET_INDEX_CODE_BY_NAME: Record<string, string> = {
   中证全债: "H11001",
 };
 
+function RefreshNotice({
+  name,
+  hasData = true,
+  updatedAt,
+  isFetching,
+  refetch,
+}: {
+  name: string;
+  hasData?: boolean;
+  updatedAt: number;
+  isFetching: boolean;
+  refetch: () => void;
+}) {
+  return (
+    <div role="status" className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-y border-border py-2 text-xs text-muted-foreground">
+      <span>{name}：{hasData ? "后台刷新失败，当前显示上次成功数据" : "数据暂时不可用，请重新加载。"}</span>
+      {hasData && updatedAt > 0 && (
+        <span className="tabular-nums">
+          上次更新时间：{new Date(updatedAt).toLocaleTimeString("zh-CN", {
+            hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+          })}
+        </span>
+      )}
+      <button
+        type="button"
+        disabled={isFetching}
+        onClick={() => refetch()}
+        className="font-medium text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {isFetching ? "重试中…" : "重试"}
+      </button>
+    </div>
+  );
+}
+
 export default function HomePage() {
   const [query, setQuery] = useState("");
   const { suggestions } = useFundSearch(query, 6);
@@ -122,6 +157,7 @@ export default function HomePage() {
   const {
     data: rankings = [],
     isError: rankingsFailed,
+    dataUpdatedAt: rankingsUpdatedAt,
     isPending: rankingsPending,
     isFetching: rankingsFetching,
     refetch: rankingsRefetch,
@@ -140,6 +176,9 @@ export default function HomePage() {
   const {
     data: marketIndices = [],
     isError: indicesFailed,
+    dataUpdatedAt: indicesUpdatedAt,
+    isFetching: indicesFetching,
+    refetch: indicesRefetch,
     isPending: indicesPending,
   } = useQuery({
     queryKey: ["marketIndices"],
@@ -147,7 +186,13 @@ export default function HomePage() {
     staleTime: STALE_TIME.marketIndices,
   });
 
-  const { data: marketStatus = null } = useQuery<MarketStatus | null>({
+  const {
+    data: marketStatus = null,
+    isError: marketStatusFailed,
+    dataUpdatedAt: marketStatusUpdatedAt,
+    isFetching: marketStatusFetching,
+    refetch: marketStatusRefetch,
+  } = useQuery<MarketStatus | null>({
     queryKey: ["marketStatus"],
     queryFn: getMarketStatus,
     staleTime: STALE_TIME.marketStatus,
@@ -157,6 +202,8 @@ export default function HomePage() {
     data: portfolio,
     isPending: portfolioPending,
     isError: portfolioFailed,
+    dataUpdatedAt: portfolioUpdatedAt,
+    isFetching: portfolioFetching,
     refetch: portfolioRefetch,
   } = useQuery<PortfolioOverviewData>({
     queryKey: ["portfolioOverview"],
@@ -207,6 +254,15 @@ export default function HomePage() {
             )}
           </div>
         </div>
+        {marketStatusFailed && (
+          <RefreshNotice
+            name="市场状态"
+            hasData={marketStatus != null}
+            updatedAt={marketStatusUpdatedAt}
+            isFetching={marketStatusFetching}
+            refetch={marketStatusRefetch}
+          />
+        )}
 
         <div className="relative mt-6 max-w-xl">
           <div className="relative">
@@ -304,6 +360,14 @@ export default function HomePage() {
               </Link>
             )}
           </div>
+          {portfolioFailed && portfolio != null && (
+            <RefreshNotice
+              name="组合总览"
+              updatedAt={portfolioUpdatedAt}
+              isFetching={portfolioFetching}
+              refetch={portfolioRefetch}
+            />
+          )}
           {portfolioState === "loading" ? (
             <div className="py-12 text-center text-sm text-muted-foreground">加载中…</div>
           ) : portfolioState === "error" ? (
@@ -348,6 +412,14 @@ export default function HomePage() {
             </h2>
             <p className="mt-1 text-xs text-muted-foreground">主要宽基指数收盘情况</p>
           </div>
+          {indicesFailed && marketIndices.length > 0 && (
+            <RefreshNotice
+              name="市场指数"
+              updatedAt={indicesUpdatedAt}
+              isFetching={indicesFetching}
+              refetch={indicesRefetch}
+            />
+          )}
           {indicesPending ? (
             <div className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
           ) : marketIndices.length > 0 ? (
@@ -404,7 +476,7 @@ export default function HomePage() {
                 热门基金排行榜
               </h2>
               <p className="mt-1 text-xs text-muted-foreground">
-                {rankingsFailed ? "数据暂时不可用，请重新加载。" : "按近一年收益排序"}
+                {rankingsFailed && rankings.length === 0 ? "数据暂时不可用，请重新加载。" : "按近一年收益排序"}
               </p>
             </div>
             <Link
@@ -415,8 +487,16 @@ export default function HomePage() {
               <ArrowRight className="ml-1 h-3 w-3" />
             </Link>
           </div>
+          {rankingsFailed && rankings.length > 0 && (
+            <RefreshNotice
+              name="基金排行榜"
+              updatedAt={rankingsUpdatedAt}
+              isFetching={rankingsFetching}
+              refetch={rankingsRefetch}
+            />
+          )}
           <div className="mt-2">
-            {rankingsFailed ? (
+            {rankingsFailed && rankings.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 py-10 text-muted-foreground">
                 <p className="text-sm">排行数据加载失败</p>
                 <button

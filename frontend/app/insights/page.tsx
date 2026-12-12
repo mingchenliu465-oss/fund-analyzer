@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import {
@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import {
   PortfolioHistoryPeriod,
   PortfolioInsights,
+  createLatestRequestGuard,
   getPortfolioInsights,
   formatCurrency,
 } from "@/services/fund";
@@ -56,41 +57,38 @@ export default function PortfolioInsightsPage() {
   const [data, setData] = useState<PortfolioInsights | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const requests = useRef(createLatestRequestGuard());
 
-  const load = () => {
+  const load = useCallback(() => {
+    const guard = requests.current;
+    const token = guard.next();
     setLoading(true);
     setError(false);
     getPortfolioInsights(period)
       .then((result) => {
-        setData(result);
+        if (guard.isLatest(token)) setData(result);
       })
       .catch(() => {
-        setData(null);
-        setError(true);
-      })
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    getPortfolioInsights(period)
-      .then((result) => {
-        if (cancelled) return;
-        setData(result);
-        setError(false);
-      })
-      .catch(() => {
-        if (cancelled) return;
+        if (!guard.isLatest(token)) return;
         setData(null);
         setError(true);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (guard.isLatest(token)) setLoading(false);
       });
-    return () => { cancelled = true; };
   }, [period]);
 
-  if (loading) {
+  useEffect(() => {
+    const guard = requests.current;
+    // 与持仓页一致：延后一拍发起，避免 effect 内同步 setState 级联渲染。
+    const timer = window.setTimeout(load, 0);
+    return () => {
+      window.clearTimeout(timer);
+      guard.next();
+    };
+  }, [load]);
+
+  if (loading && !data) {
     return <div className="mx-auto max-w-6xl px-6 py-24 text-center text-sm text-muted-foreground">正在整理你的组合数据…</div>;
   }
 
@@ -123,7 +121,9 @@ export default function PortfolioInsightsPage() {
         </div>
       </section>
 
-      {!hasHoldings ? (
+      {loading ? (
+        <div className="py-24 text-center text-sm text-muted-foreground">正在整理你的组合数据…</div>
+      ) : !hasHoldings ? (
         <div className="rounded-2xl border border-dashed border-border bg-muted/30 p-16 text-center">
           <Target className="mx-auto h-10 w-10 text-muted-foreground/40" />
           <h2 className="mt-4 text-lg font-semibold">还没有组合数据</h2>

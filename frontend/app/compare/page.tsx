@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +22,7 @@ import {
   FundDetail,
   FundSummary,
   KlinePoint,
+  createLatestRequestGuard,
   getFundDetail,
   getFundKlineHistory,
   searchFunds,
@@ -62,32 +63,45 @@ export default function ComparePage() {
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<FundSummary[]>([]);
   const [funds, setFunds] = useState<CompareFund[]>([]);
-  const [adding, setAdding] = useState(false);
+  const [addingCount, setAddingCount] = useState(0);
+  const adding = addingCount > 0;
+  const suggestionGuard = useRef(createLatestRequestGuard());
+  const fundIds = useRef(new Map<string, string>());
+  const nextId = useRef(0);
 
   // Search suggestions
   useEffect(() => {
-    if (!query.trim()) {
-      setSuggestions([]);
-      return;
-    }
+    const guard = suggestionGuard.current;
+    const token = guard.next();
+    setSuggestions([]);
+    if (!query.trim()) return;
     const t = setTimeout(() => {
       // 搜索失败时不显示任何建议（不编造候选基金）。
       searchFunds(query)
-        .then((r) => setSuggestions(r.slice(0, 6)))
-        .catch(() => setSuggestions([]));
+        .then((r) => {
+          if (guard.isLatest(token)) setSuggestions(r.slice(0, 6));
+        })
+        .catch(() => {
+          if (guard.isLatest(token)) setSuggestions([]);
+        });
     }, 250);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      guard.next();
+    };
   }, [query]);
 
   const addFund = async (code: string) => {
     const upper = code.trim().toUpperCase();
-    if (funds.find((f) => f.code === upper)) return;
+    if (!upper || fundIds.current.has(upper)) return;
 
-    const id = `f${Date.now()}`;
+    const id = `f${++nextId.current}`;
+    fundIds.current.set(upper, id);
     setFunds((prev) => [...prev, { id, code: upper, detail: null, kline: [], loading: true, error: null }]);
+    suggestionGuard.current.next();
     setQuery("");
     setSuggestions([]);
-    setAdding(true);
+    setAddingCount((count) => count + 1);
 
     try {
       const [detail, kline] = await Promise.all([
@@ -111,11 +125,14 @@ export default function ComparePage() {
         )
       );
     } finally {
-      setAdding(false);
+      setAddingCount((count) => count - 1);
     }
   };
 
   const removeFund = (id: string) => {
+    fundIds.current.forEach((currentId, code) => {
+      if (currentId === id) fundIds.current.delete(code);
+    });
     setFunds((prev) => prev.filter((f) => f.id !== id));
   };
 

@@ -34,13 +34,16 @@ import { PeerComparison } from "@/components/peer-comparison";
 import { DataFreshnessBadge, FundDataNotes } from "@/components/data-freshness";
 import {
   FUND_DETAIL_MAX_RETRIES,
+  comparableIntervalLabel,
   formatPercent,
   formatRatio,
   fundDetailRetryDelay,
+  type FundPerformance,
   getFundDetail,
   getFundDrawdownHistory,
   getFundKlineHistory,
   getFundNavHistory,
+  getFundPerformance,
   getFundStatisticsAudit,
   getHoldStructure,
   getPeerComparisonPatient,
@@ -50,6 +53,7 @@ import {
   KlinePoint,
   NavPeriod,
   recordBrowsedFund,
+  type ResearchPeriod,
   shouldRetryFundDetail,
 } from "@/services/fund";
 import { useFundSearch } from "@/hooks/use-fund-search";
@@ -183,6 +187,14 @@ export default function FundDetailPage() {
     retry: 0,
   });
 
+  const performanceQuery = useQuery({
+    queryKey: ["fundPerformance", code],
+    queryFn: () => getFundPerformance(code),
+    enabled: !!code,
+    staleTime: 30 * 60 * 1000,
+    retry: 0,
+  });
+
   // ── React Query: 同类对比 ──
   const {
     data: peers = [],
@@ -306,8 +318,6 @@ export default function FundDetailPage() {
   // 只陈述历史回撤事实，不判断适合哪类投资者（产品红线）。
   const diagnosis = `样本期内历史最大回撤为 ${formatPercent(fund.metrics.maxDrawdown)}，年化波动率为 ${formatPercent(fund.metrics.volatility)}。不同统计区间的收益与回撤结果可能存在差异。`;
 
-  const returnTone = (v: number | null) =>
-    v == null ? "text-muted-foreground" : v >= 0 ? "text-positive" : "text-negative";
   // 标签里常混入与类型同名的词（如类型“股票型”又出现在 tags 中），报头只显示一次。
   const displayTags = fund.tags.filter((t) => t !== fund.type);
 
@@ -419,6 +429,29 @@ export default function FundDetailPage() {
       </header>
 
       <FundDataNotes fund={fund} statisticsAudit={statisticsAudit} exchangeTraded={exchangeTraded} />
+
+      <section className="mt-8">
+        <h2 className="border-b border-border pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
+          区间业绩与可比口径（近一年）
+        </h2>
+        {performanceQuery.isPending ? (
+          <p className="mt-3 text-sm text-muted-foreground">加载中…</p>
+        ) : performanceQuery.isError || !performanceQuery.data ? (
+          <div className="mt-3 flex items-center gap-3 text-sm text-muted-foreground">
+            <p>区间业绩数据暂时不可用</p>
+            <button
+              type="button"
+              onClick={() => void performanceQuery.refetch()}
+              disabled={performanceQuery.isFetching}
+              className="font-medium text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              重试
+            </button>
+          </div>
+        ) : (
+          <PerformanceDetails data={performanceQuery.data} />
+        )}
+      </section>
 
       {/* 历史表现：一句白话事实陈述 */}
       <section className="mt-6 flex gap-4">
@@ -821,6 +854,85 @@ export default function FundDetailPage() {
           去对比
         </Link>
       </footer>
+    </div>
+  );
+}
+
+const PERIOD_LABELS: Record<ResearchPeriod, string> = {
+  "1m": "近1月",
+  "3m": "近3月",
+  "6m": "近6月",
+  "1y": "近1年",
+  "3y": "近3年",
+  all: "成立以来",
+};
+
+function returnTone(value: number | null) {
+  return value == null ? "text-muted-foreground" : value >= 0 ? "text-positive" : "text-negative";
+}
+
+function renderReturn(value: number | null) {
+  return <span className={returnTone(value)}>{formatPercent(value)}</span>;
+}
+
+function PerformanceDetails({ data }: { data: FundPerformance }) {
+  const { metrics, coverage, periodComparisons, definitions } = data;
+  const commonInterval = comparableIntervalLabel(metrics.commonStartDate, metrics.commonEndDate);
+
+  return (
+    <div className="text-sm tabular-nums">
+      <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 border-b border-border py-3">
+        <p>基金自身区间收益 {renderReturn(metrics.periodReturn)}</p>
+        <p className="text-muted-foreground">
+          自身区间：{comparableIntervalLabel(coverage.dataStart, coverage.dataEnd) ?? "—"}
+        </p>
+      </div>
+      <p className="mt-3">可比区间：{commonInterval ?? "共同交易日不足，未计算可比收益"}</p>
+      <div className="mt-2 flex flex-wrap gap-x-6 gap-y-1">
+        <p>可比基金收益 {renderReturn(metrics.comparableFundReturn)}</p>
+        <p>沪深300基准收益 {renderReturn(metrics.benchmarkReturn)}</p>
+        <p>超额收益 {renderReturn(metrics.excessReturn)}</p>
+      </div>
+      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+        超额收益 = 可比区间基金收益 − 同区间沪深300基准收益，两者起止日相同。
+      </p>
+
+      <div className="mt-4 overflow-x-auto">
+        <table className="w-full whitespace-nowrap text-right">
+          <thead className="border-y border-border text-xs text-muted-foreground">
+            <tr>
+              <th scope="col" className="py-2 text-left">周期</th>
+              <th scope="col" className="pl-4">自身区间收益</th>
+              <th scope="col" className="pl-4">可比基金收益</th>
+              <th scope="col" className="pl-4">基准收益</th>
+              <th scope="col" className="pl-4">超额收益</th>
+              <th scope="col" className="pl-4">可比区间</th>
+            </tr>
+          </thead>
+          <tbody>
+            {periodComparisons.map((row) => (
+              <tr key={row.period} className="border-b border-border/60">
+                <th scope="row" className="py-2 text-left font-medium">{PERIOD_LABELS[row.period]}</th>
+                <td className="pl-4">{renderReturn(row.fundReturn)}</td>
+                <td className="pl-4">{renderReturn(row.comparableFundReturn)}</td>
+                <td className="pl-4">{renderReturn(row.benchmarkReturn)}</td>
+                <td className="pl-4">{renderReturn(row.excessReturn)}</td>
+                <td className="pl-4">
+                  {comparableIntervalLabel(row.commonStartDate, row.commonEndDate) ?? "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {definitions.length > 0 && (
+        <ul className="mt-3 list-disc space-y-1 pl-4 text-xs leading-relaxed text-muted-foreground">
+          {definitions.map((definition, index) => (
+            <li key={index}>{definition}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

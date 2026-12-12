@@ -1,35 +1,46 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import { BarChart3, RotateCcw, Scale, Search, TrendingDown, TrendingUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { FundSummary, formatCurrency, formatPercent, getAllFunds } from "@/services/fund";
+import { FundSummary, createLatestRequestGuard, formatCurrency, formatPercent, getAllFunds } from "@/services/fund";
 
 export default function FundListPage() {
   const [funds, setFunds] = useState<FundSummary[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const requests = useRef(createLatestRequestGuard());
 
   useEffect(() => {
+    const guard = requests.current;
+    const token = guard.next();
     const timer = setTimeout(() => {
+      if (!guard.isLatest(token)) return;
       setLoading(true);
       getAllFunds(query)
         .then((rows) => {
+          if (!guard.isLatest(token)) return;
           setFunds(rows);
           setFailed(false);
         })
         .catch(() => {
+          if (!guard.isLatest(token)) return;
           setFunds([]);
           setFailed(true);
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (guard.isLatest(token)) setLoading(false);
+        });
     }, 300);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      guard.next();
+    };
   }, [query]);
 
   const filteredFunds = useMemo(() => {

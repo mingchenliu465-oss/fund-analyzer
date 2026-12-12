@@ -138,6 +138,55 @@ export interface FundStatisticsAudit {
   notes: string[];
 }
 
+export type ResearchPeriod = "1m" | "3m" | "6m" | "1y" | "3y" | "all";
+
+interface CommonInterval {
+  commonStartDate: string | null;
+  commonEndDate: string | null;
+}
+
+interface PerformanceReturns extends CommonInterval {
+  annualizedReturn: number | null;
+  /** 以下三项收益使用相同的首末共同交易日。 */
+  comparableFundReturn: number | null;
+  benchmarkReturn: number | null;
+  excessReturn: number | null;
+}
+
+export interface PeriodComparison extends PerformanceReturns {
+  period: ResearchPeriod;
+  status: string;
+  sampleCount: number;
+  fundReturn: number | null;
+}
+
+export interface FundPerformance {
+  code: string;
+  name: string;
+  period: ResearchPeriod;
+  metricStatus: string;
+  metrics: PerformanceReturns & { periodReturn: number | null };
+  periodComparisons: PeriodComparison[];
+  coverage: CommonInterval & {
+    dataStart: string | null;
+    dataEnd: string | null;
+    sampleCount: number;
+    matchedSamples: number;
+    qualityStatus: string;
+  };
+  source: string;
+  benchmarkSource: string | null;
+  generatedAt: string;
+  definitions: string[];
+}
+
+export function comparableIntervalLabel(
+  commonStartDate: string | null,
+  commonEndDate: string | null
+): string | null {
+  return commonStartDate && commonEndDate ? `${commonStartDate} 至 ${commonEndDate}` : null;
+}
+
 export interface MarketIndex {
   code: string;
   name: string;
@@ -569,6 +618,17 @@ export async function getFundStatisticsAudit(
 ): Promise<FundStatisticsAudit> {
   return fetchJson<FundStatisticsAudit>(
     `/api/analysis/statistics/${encodeURIComponent(code.trim().toUpperCase())}?period=${encodeURIComponent(period)}`,
+    undefined,
+    DETAIL_TIMEOUT_MS
+  );
+}
+
+export async function getFundPerformance(
+  code: string,
+  period: ResearchPeriod = "1y"
+): Promise<FundPerformance> {
+  return fetchJson<FundPerformance>(
+    `/api/analysis/performance/${encodeURIComponent(code.trim().toUpperCase())}?period=${encodeURIComponent(period)}`,
     undefined,
     DETAIL_TIMEOUT_MS
   );
@@ -1010,6 +1070,77 @@ export function createLatestRequestGuard(): {
       return token > 0 && token === latest;
     },
   };
+}
+
+export function parsePositiveNumber(raw: string): number | null {
+  if (!raw.trim()) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+// 交易日期使用本机日历，避免 UTC 日期在午夜前后相差一天。
+export function localTradeDate(date = new Date()): string {
+  const year = String(date.getFullYear()).padStart(4, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function validateTradeDate(raw: string, label: string, today = localTradeDate()): string | null {
+  if (!raw) return `请选择${label}`;
+  const invalid = `${label}必须为有效日期（yyyy-mm-dd）`;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return invalid;
+  const [year, month, day] = raw.split("-").map(Number);
+  const date = new Date(0);
+  date.setFullYear(year, month - 1, day);
+  if (year === 0 || localTradeDate(date) !== raw) return invalid;
+  return raw > today ? `${label}不能晚于今天` : null;
+}
+
+type TradeValidation<T> = { error: string } | { value: T };
+
+export function validateHoldingEditForm(
+  input: { buyDate: string; buyAmount: string; buyNav: string; shares: string; fee: string },
+  today = localTradeDate(),
+): TradeValidation<{
+  buy_date: string;
+  buy_amount: number;
+  buy_nav: number;
+  shares: number;
+  fee: number;
+}> {
+  const error = validateTradeDate(input.buyDate, "买入日期", today);
+  if (error) return { error };
+  const buyAmount = parsePositiveNumber(input.buyAmount);
+  if (buyAmount == null) return { error: "买入金额必须大于 0" };
+  const buyNav = parsePositiveNumber(input.buyNav);
+  if (buyNav == null) return { error: "买入净值必须大于 0" };
+  const shares = parsePositiveNumber(input.shares);
+  if (shares == null) return { error: "买入份额必须大于 0" };
+  const fee = input.fee.trim() === "" ? 0 : Number(input.fee);
+  if (!Number.isFinite(fee) || fee < 0) return { error: "手续费必须为非负数" };
+  return { value: { buy_date: input.buyDate, buy_amount: buyAmount, buy_nav: buyNav, shares, fee } };
+}
+
+export function validateSellForm(
+  input: {
+    sellDate: string;
+    sellNav: string;
+    useManualAmount: boolean;
+    sellAmount: string;
+    buyDate: string;
+  },
+  today = localTradeDate(),
+): TradeValidation<{ sell_date: string; sell_nav: number; sell_amount: number | null }> {
+  const error = validateTradeDate(input.sellDate, "卖出日期", today)
+    ?? validateTradeDate(input.buyDate, "买入日期", today);
+  if (error) return { error };
+  if (input.sellDate < input.buyDate) return { error: "卖出日期不能早于买入日期" };
+  const sellNav = parsePositiveNumber(input.sellNav);
+  if (sellNav == null) return { error: "卖出净值必须大于 0" };
+  const sellAmount = input.useManualAmount ? parsePositiveNumber(input.sellAmount) : null;
+  if (input.useManualAmount && sellAmount == null) return { error: "卖出金额必须大于 0" };
+  return { value: { sell_date: input.sellDate, sell_nav: sellNav, sell_amount: sellAmount } };
 }
 
 // ---------------------------------------------------------------------------

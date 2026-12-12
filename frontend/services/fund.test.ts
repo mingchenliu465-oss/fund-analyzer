@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
+  comparableIntervalLabel,
   countConclusions,
   createLatestRequestGuard,
   fetchUntilNonEmpty,
@@ -11,6 +12,7 @@ import {
   FUND_DETAIL_MAX_RETRIES,
   fundDetailRetryDelay,
   isFundNotFoundError,
+  parsePositiveNumber,
   plainBacktestSummary,
   plainHistoryFrequencySummary,
   realizedProfit,
@@ -20,8 +22,107 @@ import {
   todayInShanghai,
   profitToneClass,
   escapeCsvCell,
+  validateHoldingEditForm,
+  validateSellForm,
+  validateTradeDate,
   type PortfolioOverview,
 } from "./fund";
+
+describe("交易表单校验", () => {
+  const today = "2026-03-01";
+  const edit = { buyDate: "2026-02-28", buyAmount: "100", buyNav: "1.25", shares: "80", fee: "" };
+  const sell = {
+    buyDate: edit.buyDate,
+    sellDate: today,
+    sellNav: "1.5",
+    useManualAmount: false,
+    sellAmount: "1abc",
+  };
+
+  it("只接受完整的有限正数", () => {
+    expect(parsePositiveNumber("1.25")).toBe(1.25);
+    for (const raw of ["", " ", "0", "-1", "1abc", "Infinity", "NaN", "1e999"]) {
+      expect(parsePositiveNumber(raw)).toBeNull();
+    }
+  });
+
+  it("日期必须真实、格式完整且不晚于今天", () => {
+    expect(validateTradeDate(today, "买入日期", today)).toBeNull();
+    expect(validateTradeDate("2024-02-29", "买入日期", today)).toBeNull();
+    for (const raw of ["", "2026-2-01", "2026-02-30", "2026-03-02", "0000-01-01"]) {
+      expect(validateTradeDate(raw, "买入日期", today)).toContain("买入日期");
+    }
+  });
+
+  it("编辑时转换数值，空手续费按零处理", () => {
+    expect(validateHoldingEditForm(edit, today)).toEqual({
+      value: { buy_date: edit.buyDate, buy_amount: 100, buy_nav: 1.25, shares: 80, fee: 0 },
+    });
+    expect(validateHoldingEditForm({ ...edit, fee: "0.5" }, today)).toMatchObject({ value: { fee: 0.5 } });
+  });
+
+  it("编辑错误指明具体字段", () => {
+    for (const [field, raw, label] of [
+      ["buyDate", "2026-02-30", "买入日期"],
+      ["buyAmount", "0", "买入金额"],
+      ["buyNav", "1abc", "买入净值"],
+      ["shares", "-1", "份额"],
+      ["fee", "-1", "手续费"],
+      ["fee", "Infinity", "手续费"],
+      ["fee", "1abc", "手续费"],
+    ]) {
+      expect(validateHoldingEditForm({ ...edit, [field]: raw }, today)).toEqual({
+        error: expect.stringContaining(label),
+      });
+    }
+  });
+
+  it("自动计算时忽略手动金额，允许同日卖出", () => {
+    expect(validateSellForm({ ...sell, sellDate: sell.buyDate }, today)).toEqual({
+      value: { sell_date: sell.buyDate, sell_nav: 1.5, sell_amount: null },
+    });
+  });
+
+  it("手动登记时必须提供有效正金额", () => {
+    const manual = { ...sell, useManualAmount: true };
+    expect(validateSellForm({ ...manual, sellAmount: "119.5" }, today)).toEqual({
+      value: { sell_date: today, sell_nav: 1.5, sell_amount: 119.5 },
+    });
+    for (const raw of ["", "0", "-1", "1abc", "Infinity", "NaN"]) {
+      expect(validateSellForm({ ...manual, sellAmount: raw }, today)).toEqual({
+        error: expect.stringContaining("卖出金额"),
+      });
+      expect(validateSellForm({ ...sell, sellNav: raw }, today)).toEqual({
+        error: expect.stringContaining("卖出净值"),
+      });
+    }
+  });
+
+  it("卖出日期不能早于买入日期或晚于今天", () => {
+    for (const sellDate of ["2026-02-27", "2026-03-02", "2026-02-30"]) {
+      expect(validateSellForm({ ...sell, sellDate }, today)).toEqual({
+        error: expect.stringContaining("卖出日期"),
+      });
+    }
+  });
+});
+
+describe("comparableIntervalLabel", () => {
+  it("起止日齐全时显示可比区间", () => {
+    expect(comparableIntervalLabel("2025-01-02", "2025-12-31")).toBe("2025-01-02 至 2025-12-31");
+  });
+
+  it("任一日期为 null 时不显示区间", () => {
+    expect(comparableIntervalLabel(null, "2025-12-31")).toBeNull();
+    expect(comparableIntervalLabel("2025-01-02", null)).toBeNull();
+    expect(comparableIntervalLabel(null, null)).toBeNull();
+  });
+
+  it("任一日期为空串时不显示区间", () => {
+    expect(comparableIntervalLabel("", "2025-12-31")).toBeNull();
+    expect(comparableIntervalLabel("2025-01-02", "")).toBeNull();
+  });
+});
 
 // 持仓页周期切换/连续刷新竞态：旧响应（成功或失败）不得覆盖新选择。
 describe("createLatestRequestGuard", () => {

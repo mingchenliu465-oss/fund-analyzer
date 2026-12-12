@@ -1,10 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { formatCurrency, formatPercentValue, realizedProfit, todayInShanghai } from "@/services/fund";
+import {
+  formatCurrency,
+  formatPercentValue,
+  parsePositiveNumber,
+  realizedProfit,
+  todayInShanghai,
+  validateHoldingEditForm,
+  validateSellForm,
+} from "@/services/fund";
 import type { HoldingItem, HoldingCreate, SellFormData } from "@/services/fund";
 
 interface TradeModalProps {
@@ -12,11 +20,16 @@ interface TradeModalProps {
   mode: "sell" | "edit";
   holding: HoldingItem;
   onClose: () => void;
-  onConfirmSell: (id: number, data: SellFormData) => void;
-  onConfirmEdit: (id: number, data: HoldingCreate) => void;
+  onConfirmSell: (id: number, data: SellFormData) => Promise<void> | void;
+  onConfirmEdit: (id: number, data: HoldingCreate) => Promise<void> | void;
 }
 
-export function TradeModal({
+export function TradeModal(props: TradeModalProps) {
+  // 切换持仓或模式时重建表单，隔离旧提交的状态与错误。
+  return <TradeForm key={`${props.mode}:${props.holding.id}`} {...props} />;
+}
+
+function TradeForm({
   open,
   mode,
   holding,
@@ -26,8 +39,9 @@ export function TradeModal({
 }: TradeModalProps) {
   const today = todayInShanghai();
   const initialSellNav = holding.current_nav != null ? String(holding.current_nav) : "";
-  const formKey = `${mode}:${holding.id}`;
-  const [formOwner, setFormOwner] = useState(formKey);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // ── Sell form state ──
   const [sellDate, setSellDate] = useState(today);
@@ -43,42 +57,39 @@ export function TradeModal({
   const [fee, setFee] = useState(holding.fee != null ? String(holding.fee) : "");
   const [notes, setNotes] = useState(holding.notes ?? "");
 
-  // 弹窗实例复用时，仅在持仓或模式切换后重置两组表单，保留同一笔的用户输入。
-  if (formOwner !== formKey) {
-    setFormOwner(formKey);
-    setSellDate(today);
-    setSellNav(initialSellNav);
-    setUseManualAmount(false);
-    setSellAmount("");
-    setBuyDate(holding.buy_date);
-    setBuyAmount(String(holding.buy_amount));
-    setBuyNav(String(holding.buy_nav));
-    setShares(String(holding.shares));
-    setFee(holding.fee != null ? String(holding.fee) : "");
-    setNotes(holding.notes ?? "");
-  }
+  const handleClose = () => {
+    if (!submittingRef.current) onClose();
+  };
+
+  const submit = async (confirm: () => Promise<void> | void) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await confirm();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请稍后重试");
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
 
   // Auto-calc sell amount from shares × sell NAV (preview; backend is authoritative)
-  const sellNavNum = parseFloat(sellNav);
-  const sellNavValid = Number.isFinite(sellNavNum) && sellNavNum > 0;
+  const sellNavNum = parsePositiveNumber(sellNav);
   const sharesNum = holding.shares;
-  const autoAmount =
-    sellNavValid && sharesNum > 0
+  const calculatedAmount =
+    sellNavNum != null && sharesNum > 0
       ? Math.round(sharesNum * sellNavNum * 100) / 100
       : 0;
+  const autoAmount = Number.isFinite(calculatedAmount) ? calculatedAmount : 0;
 
   // Preview P&L using effective amount
   const cost = holding.cost;
-  const manualAmountNum = parseFloat(sellAmount);
-  const manualAmountValid = Number.isFinite(manualAmountNum) && manualAmountNum > 0;
-  const effectiveAmount = useManualAmount
-    ? manualAmountValid
-      ? manualAmountNum
-      : 0
-    : autoAmount;
+  const effectiveAmount = useManualAmount ? (parsePositiveNumber(sellAmount) ?? 0) : autoAmount;
   // 成本缺失不能补零，否则会把全部卖出金额误报为盈利。
   const preview = effectiveAmount > 0 && cost != null ? realizedProfit(cost, effectiveAmount) : null;
-  const canConfirmSell = Boolean(sellDate) && sellNavValid && effectiveAmount > 0;
 
   const handleToggleManualAmount = (checked: boolean) => {
     setUseManualAmount(checked);
@@ -87,32 +98,21 @@ export function TradeModal({
     }
   };
 
-  const handleConfirmSell = () => {
-    onConfirmSell(holding.id, {
-      sell_date: sellDate,
-      sell_amount: useManualAmount ? manualAmountNum : null,
-      sell_nav: sellNavNum,
-    });
-  };
-
-  const handleConfirmEdit = () => {
-    onConfirmEdit(holding.id, {
-      fund_code: holding.fund_code,
-      fund_name: holding.fund_name,
-      fund_type: holding.fund_type,
-      buy_date: buyDate,
-      buy_amount: parseFloat(buyAmount) || 0,
-      buy_nav: parseFloat(buyNav) || 0,
-      shares: parseFloat(shares) || 0,
-      fee: parseFloat(fee) || 0,
-      notes,
-    });
-  };
-
   // ── Sell mode ──
   if (mode === "sell") {
+    const sell = validateSellForm(
+      { sellDate, sellNav, useManualAmount, sellAmount, buyDate: holding.buy_date },
+      today,
+    );
+    const canConfirmSell = "value" in sell && effectiveAmount > 0;
+    const error = "error" in sell ? sell.error : effectiveAmount > 0 ? submitError : "卖出金额必须大于 0";
+    const handleConfirmSell = () => {
+      if (!canConfirmSell || "error" in sell) return;
+      return submit(() => onConfirmSell(holding.id, sell.value));
+    };
+
     return (
-      <Modal open={open} onClose={onClose} title="卖出持仓">
+      <Modal open={open} onClose={handleClose} title="卖出持仓">
         {/* Holding context */}
         <div className="mb-4 rounded-xl border border-border bg-muted/30 p-3 space-y-1.5 text-sm">
           <div className="flex justify-between">
@@ -143,6 +143,8 @@ export function TradeModal({
             <label className="text-xs text-muted-foreground">卖出日期</label>
             <Input
               type="date"
+              min={holding.buy_date}
+              max={today}
               value={sellDate}
               onChange={(e) => setSellDate(e.target.value)}
               className="mt-1 h-10 rounded-xl"
@@ -205,23 +207,25 @@ export function TradeModal({
           {effectiveAmount > 0 && cost == null && (
             <p className="text-sm text-muted-foreground">成本数据不可用，无法预估实现盈亏</p>
           )}
+          {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
         </div>
 
         {/* Actions */}
         <div className="mt-5 flex gap-3">
           <Button
             variant="outline"
-            onClick={onClose}
+            onClick={handleClose}
+            disabled={submitting}
             className="flex-1 h-10 rounded-xl"
           >
             取消
           </Button>
           <Button
             onClick={handleConfirmSell}
-            disabled={!canConfirmSell}
+            disabled={submitting || !canConfirmSell}
             className="flex-1 h-10 rounded-xl bg-red-600 text-white hover:bg-red-700"
           >
-            确认卖出
+            {submitting ? "处理中…" : "确认卖出"}
           </Button>
         </div>
       </Modal>
@@ -229,8 +233,21 @@ export function TradeModal({
   }
 
   // ── Edit mode ──
+  const edit = validateHoldingEditForm({ buyDate, buyAmount, buyNav, shares, fee }, today);
+  const error = "error" in edit ? edit.error : submitError;
+  const handleConfirmEdit = () => {
+    if ("error" in edit) return;
+    return submit(() => onConfirmEdit(holding.id, {
+      fund_code: holding.fund_code,
+      fund_name: holding.fund_name,
+      fund_type: holding.fund_type,
+      ...edit.value,
+      notes,
+    }));
+  };
+
   return (
-    <Modal open={open} onClose={onClose} title="编辑持仓">
+    <Modal open={open} onClose={handleClose} title="编辑持仓">
       <div className="space-y-3">
         <div className="rounded-xl border border-border bg-muted/30 p-3 text-sm">
           <span className="text-muted-foreground">基金：</span>
@@ -242,6 +259,7 @@ export function TradeModal({
           <label className="text-xs text-muted-foreground">买入日期</label>
           <Input
             type="date"
+            max={today}
             value={buyDate}
             onChange={(e) => setBuyDate(e.target.value)}
             className="mt-1 h-10 rounded-xl"
@@ -281,8 +299,8 @@ export function TradeModal({
           <div>
             <label className="text-xs text-muted-foreground">手续费</label>
             <Input
-              type="number"
-              step="0.01"
+              type="text"
+              inputMode="decimal"
               value={fee}
               onChange={(e) => setFee(e.target.value)}
               className="mt-1 h-10 rounded-xl"
@@ -298,22 +316,24 @@ export function TradeModal({
             className="mt-1 h-10 rounded-xl"
           />
         </div>
+        {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
       </div>
 
       <div className="mt-5 flex gap-3">
         <Button
           variant="outline"
-          onClick={onClose}
+          onClick={handleClose}
+          disabled={submitting}
           className="flex-1 h-10 rounded-xl"
         >
           取消
         </Button>
         <Button
           onClick={handleConfirmEdit}
-          disabled={!buyDate || !buyAmount || !buyNav || !shares}
+          disabled={submitting || "error" in edit}
           className="flex-1 h-10 rounded-xl bg-foreground text-background hover:bg-foreground/90"
         >
-          保存修改
+          {submitting ? "处理中…" : "保存修改"}
         </Button>
       </div>
     </Modal>
