@@ -35,6 +35,11 @@ class FundReturns(BaseModel):
     weekly: float | None = None
     monthly: float | None = None
     yearly: float | None = None
+    # 近一年收益的实际起止观测日：起点是「约 365 天前」目标日之前最近的
+    # 一次真实观测，不一定恰好相隔 365 天。yearly 为 None 时两者为 None；
+    # 旧快照/旧接口无此字段时前端须显示未知，不得用净值日期反推起点。
+    yearly_start_date: str | None = Field(default=None, alias="yearlyStartDate")
+    yearly_end_date: str | None = Field(default=None, alias="yearlyEndDate")
 
 
 class FundMetrics(BaseModel):
@@ -58,6 +63,23 @@ class FundMetrics(BaseModel):
     beta: float | None = None
     sortino: float | None = None
     information_ratio: float | None = Field(default=None, alias="informationRatio")
+    # ── 计算依据（与指标同一次计算产出，前端展开卡只展示、不重算）──
+    # 样本为传入 _metrics_from_nav 的净值序列：详情页是全部可用历史，
+    # 共同区间比较是交集样本。日期缺失/无法解析时为 None，前端显示未知；
+    # 样本期内无回撤（max_drawdown == 0）时峰谷日期为 None（无从定义）。
+    observations: int | None = None
+    # 剔除跨缺口多日收益后的单日收益样本数（波动率/夏普的实际样本）。
+    daily_return_samples: int | None = Field(
+        default=None, alias="dailyReturnSamples"
+    )
+    data_start: str | None = Field(default=None, alias="dataStart")
+    data_end: str | None = Field(default=None, alias="dataEnd")
+    max_drawdown_peak_date: str | None = Field(
+        default=None, alias="maxDrawdownPeakDate"
+    )
+    max_drawdown_trough_date: str | None = Field(
+        default=None, alias="maxDrawdownTroughDate"
+    )
 
 
 class Sector(BaseModel):

@@ -1640,13 +1640,22 @@ def _returns_from_nav(
     dates = nav_df["净值日期"]
     latest = float(basis.iloc[-1])
 
-    def _pct_for_days(days: int) -> float | None:
+    def _pct_for_days(days: int) -> tuple[float | None, Any]:
+        """区间收益与起点观测的原始日期值（供计算依据披露实际起止日）。
+
+        全程按位置取值：索引标签可能重复，按标签回查日期会取到多行。
+        """
         target = dates.iloc[-1] - timedelta(days=days)
-        past = basis[dates <= target]
-        if past.empty:
-            return None
-        past_nav = _optional_float(past.iloc[-1])
-        return (latest - past_nav) / past_nav if past_nav and past_nav > 0 else None
+        positions = [
+            index for index, keep in enumerate((dates <= target).tolist()) if keep
+        ]
+        if not positions:
+            return None, None
+        position = positions[-1]
+        past_nav = _optional_float(basis.iloc[position])
+        if not past_nav or past_nav <= 0:
+            return None, None
+        return (latest - past_nav) / past_nav, dates.iloc[position]
 
     previous = _optional_float(basis.iloc[-2])
     if (
@@ -1655,11 +1664,33 @@ def _returns_from_nav(
     ):
         raise ValueError("净值数据包含无效值，无法计算收益")
     daily = (latest - previous) / previous
-    weekly = _pct_for_days(7)
-    monthly = _pct_for_days(30)
-    yearly = _pct_for_days(365)
+    weekly, _ = _pct_for_days(7)
+    monthly, _ = _pct_for_days(30)
+    yearly, yearly_start = _pct_for_days(365)
+    # 起止观测日只在 yearly 真算出来时披露；日期无法解析则为 None（未知），
+    # 不用目标日（最新日 - 365 天）冒充实际观测日。
+    yearly_start_date = _to_date(yearly_start) if yearly is not None else None
+    yearly_end_date = _to_date(dates.iloc[-1]) if yearly is not None else None
 
-    return FundReturns(daily=daily, weekly=weekly, monthly=monthly, yearly=yearly)
+    return FundReturns(
+        daily=daily,
+        weekly=weekly,
+        monthly=monthly,
+        yearly=yearly,
+        yearly_start_date=yearly_start_date.isoformat() if yearly_start_date else None,
+        yearly_end_date=yearly_end_date.isoformat() if yearly_end_date else None,
+    )
+
+
+def _evidence_date(dates: Any, index: int | None) -> str | None:
+    """计算依据用的观测日：无日期列/下标为空/无法解析一律 None（未知）。"""
+    if dates is None or index is None:
+        return None
+    try:
+        parsed = _to_date(dates.iloc[index])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    return parsed.isoformat() if parsed else None
 
 
 def _metrics_from_nav(
@@ -1696,15 +1727,28 @@ def _metrics_from_nav(
         float(returns.std() * (252**0.5)) if len(returns) >= 2 else None
     )
 
-    # 最大回撤
+    # 最大回撤（同时记峰谷下标，供计算依据披露峰谷日期）。取舍与
+    # comparison_service.drawdown_episodes 一致：触及前高即修复、峰顶
+    # 平台取最后一天（>= 更新峰日），谷底并列保留首次（> 更新谷日）。
     peak = nav[0]
+    peak_index = 0
     max_dd = 0.0
-    for v in nav:
-        if v > peak:
+    max_dd_peak_index: int | None = None
+    max_dd_trough_index: int | None = None
+    for index, v in enumerate(nav):
+        if v >= peak:
             peak = v
+            peak_index = index
         dd = (peak - v) / peak
         if dd > max_dd:
             max_dd = dd
+            max_dd_peak_index = peak_index
+            max_dd_trough_index = index
+    # 连乘浮点微差（与回撤事件同一 1e-9 容差）不算回撤：不披露峰谷日期，
+    # 避免 max_drawdown 显示 -0.00% 却挂着一对峰谷日。
+    if max_dd <= 1e-9:
+        max_dd_peak_index = None
+        max_dd_trough_index = None
 
     # 夏普：无风险利率按 2% 年化。
     # 注意 excess.std() == 0 时夏普无定义（分母为 0），必须返回 None ——
@@ -1731,6 +1775,15 @@ def _metrics_from_nav(
         beta=None,
         sortino=None,
         information_ratio=None,
+        # 计算依据：与上面指标同一样本、同一次计算。无日期列或日期
+        # 无法解析时为 None（前端显示未知），不用行号/当前日期补齐；
+        # 无回撤时峰谷下标为 None，日期随之为 None。
+        observations=len(nav_df),
+        daily_return_samples=len(returns),
+        data_start=_evidence_date(dates, 0),
+        data_end=_evidence_date(dates, len(nav_df) - 1),
+        max_drawdown_peak_date=_evidence_date(dates, max_dd_peak_index),
+        max_drawdown_trough_date=_evidence_date(dates, max_dd_trough_index),
     )
 
 

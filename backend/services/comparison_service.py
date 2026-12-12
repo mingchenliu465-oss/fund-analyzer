@@ -84,6 +84,10 @@ def _common_results(sample: pd.DataFrame, is_etf: bool | None) -> dict:
             "annualized_return": annualized,
             "annualized_volatility": round(risk.volatility, 4) if risk.volatility is not None else None,
             "max_drawdown": round(risk.max_drawdown, 4),
+            # 计算依据：峰谷日期与 max_drawdown 同一次计算（_metrics_from_nav），
+            # 无回撤时为 None；前端展开卡只展示，不从回撤事件反推。
+            "max_drawdown_peak_date": risk.max_drawdown_peak_date,
+            "max_drawdown_trough_date": risk.max_drawdown_trough_date,
             "volatility_sample_count": len(fund_service.daily_returns(index, dates)),
         },
         "drawdown_episodes": drawdown_episodes(days, values),
