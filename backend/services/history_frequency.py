@@ -30,8 +30,9 @@
 证据纪律（阈值写死，报告披露）：
 - 可用历史不足 3 年 → 拒绝出结论（与回测引擎同一条纪律）。
 - 12 个月起点数 < 100 → 整体只能写“证据不足”，数字照常列示、结论降级。
-- 某年起点数 < 30 → 该年只能写“证据不足”；跌破 5% 事件数 < 30 →
-  回本分布只能写“证据不足”，不报中位数当结论。
+- 某年起点数 < 30 → 该年只能写“证据不足”。
+- 跌破 5% 后已回升事件数 < 30 → 回本分布只能写“证据不足”，不报中位数、p75 和 p90。
+  分位数仅描述已回升样本的条件分布，未回升事件（含右删失）不进入分位数计算。
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ PAYBACK_WINDOW = 504  # 回本观察窗：起点后 24 个月
 DRAWDOWN_THRESHOLDS: tuple[float, ...] = (0.05, 0.10, 0.15)
 MIN_ORIGINS_12M = 100  # 整体证据门槛：12 个月起点数低于此值只能写“证据不足”
 MIN_YEAR_ORIGINS = 30  # 逐年证据门槛
-MIN_PAYBACK_EVENTS = 30  # 回本分布证据门槛
+MIN_PAYBACK_EVENTS = 30  # 报告回本分位数所需的最少已回升事件数
 
 FIXED_DISCLAIMER = "历史频率不代表未来表现。本页只数过去发生了多少次，不对未来做任何判断，不提供买卖意见。"
 
@@ -161,16 +162,17 @@ def compute_history_frequency(nav: pd.Series) -> dict:
             unrecovered += 1
     events = len(breaches)
     payback_days.sort()
+    enough_recoveries = len(payback_days) >= MIN_PAYBACK_EVENTS
     result["payback_5pct"] = {
         "origins": n - 1,
         "events": events,
         "recovered": len(payback_days),
         "unrecovered": unrecovered,
         "unrecovered_share": (unrecovered / events if events else None),
-        "median_days": _quantile(payback_days, 0.5) if events >= MIN_PAYBACK_EVENTS else None,
-        "p75_days": _quantile(payback_days, 0.75) if events >= MIN_PAYBACK_EVENTS else None,
-        "p90_days": _quantile(payback_days, 0.90) if events >= MIN_PAYBACK_EVENTS else None,
-        "evidence": "足" if events >= MIN_PAYBACK_EVENTS else "不足",
+        "median_days": _quantile(payback_days, 0.5) if enough_recoveries else None,
+        "p75_days": _quantile(payback_days, 0.75) if enough_recoveries else None,
+        "p90_days": _quantile(payback_days, 0.90) if enough_recoveries else None,
+        "evidence": "足" if enough_recoveries else "不足",
     }
     return result
 
@@ -188,7 +190,8 @@ def run_history_frequency(nav_frame: pd.DataFrame, code: str, name: str = "") ->
         "重叠起点警告：起点是每个交易日，相邻窗口重叠 251 天，n 是滚动起点数、不是独立样本数；并列的不重叠 12 个月 block 数才是可比的独立段数，不得用滚动 n 暗示证据强度。",
         "期限换算：6 个月 = 126 个交易日、12 个月 = 252 个交易日、24 个月 = 504 个交易日，是交易日近似，不是自然月精确换算。",
         "回本口径：起点是全部交易日（回本观察窗是 24 个月，不限于 12 个月完整窗口的起点）；跌破 5% 指净值首次跌破决策日净值的 95%（相对决策日下跌 5%），须在决策日后 504 个交易日内发生；回升指跌破日之后首次回到决策日净值水平，限决策日后 504 个交易日内；回本天数 = 回升日 − 决策日（含跌下去的过程）；24 个月内或数据结束前未回升的记为“未回升”（含右删失，即窗口被数据末尾截断的起点）。",
-        "证据纪律：可用历史不足 3 年拒绝出结论；12 个月起点数不足 100 时整体只能写“证据不足”；某年起点数不足 30 时该年只能写“证据不足”；跌破 5% 事件不足 30 时回本分布不报中位数。",
+        f"证据纪律：可用历史不足 3 年拒绝出结论；12 个月起点数不足 100 时整体只能写“证据不足”；某年起点数不足 30 时该年只能写“证据不足”；跌破 5% 后已回升事件不足 {MIN_PAYBACK_EVENTS} 时回本分布不报中位数、p75 和 p90。"
+        "回本分位数仅描述已回升样本的条件分布，未回升事件（含右删失）不进入分位数计算。",
         "费用：净值口径不含申购/赎回费，扣费后为正的频率会更低一点；本页不把净值频率包装成到手收益频率。",
         "幸存者偏差：本工具只统计单只存续基金，未使用包含已清盘基金的历史基金池，幸存者偏差未消除；频率不可外推为全市场结论。",
         FIXED_DISCLAIMER,

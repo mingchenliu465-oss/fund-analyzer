@@ -30,24 +30,32 @@ def select_nav(
     """返回所选区间、完整清洗历史及质量计数。"""
     raw = fund_service.nav_history(code)
     cleaned, duplicates, invalid = overview_service.clean_nav(raw)
+    today = as_of or datetime.now().date()
+    cleaned = cleaned[cleaned["净值日期"] < pd.Timestamp(today + timedelta(days=1))]
     if period == ResearchPeriod.ALL:
         return cleaned.copy(), cleaned, duplicates, invalid
-    today = as_of or datetime.now().date()
     cutoff = pd.Timestamp(today - timedelta(days=overview_service.PERIOD_DAYS[period]))
     return cleaned[cleaned["净值日期"] >= cutoff].reset_index(drop=True), cleaned, duplicates, invalid
 
 
 def annualized_return(frame: pd.DataFrame) -> float | None:
     """按真实首末日期做几何年化；不足两个不同日期时不可计算。"""
-    if len(frame) < 2:
+    if len(frame) < 2 or frame["净值日期"].isna().any():
         return None
     days = int((frame["净值日期"].iloc[-1] - frame["净值日期"].iloc[0]).days)
     if days <= 0:
         return None
-    first, last = float(frame["累计净值"].iloc[0]), float(frame["累计净值"].iloc[-1])
+    nav = pd.to_numeric(frame["累计净值"], errors="coerce").astype(float).to_numpy()
+    if not np.isfinite(nav).all():
+        return None
+    first, last = float(nav[0]), float(nav[-1])
     if first <= 0 or last <= 0:
         return None
-    return round(float((last / first) ** (365.25 / days) - 1), 4)
+    try:
+        result = (last / first) ** (365.25 / days) - 1
+    except OverflowError:
+        return None
+    return round(result, 4) if math.isfinite(result) else None
 
 
 def _calendar_returns(frame: pd.DataFrame, frequency: str, as_of: date) -> list[dict]:
@@ -160,8 +168,8 @@ def performance(code: str, period: ResearchPeriod, as_of: date | None = None) ->
 
 def downside_deviation(nav: pd.Series) -> float | None:
     """下行偏差：负超额收益对全部收益样本取均方，252 日年化。"""
-    values = pd.to_numeric(nav, errors="coerce").dropna().astype(float).to_numpy()
-    if len(values) < 3 or np.any(values <= 0):
+    values = pd.to_numeric(nav, errors="coerce").astype(float).to_numpy()
+    if len(values) < 3 or not np.isfinite(values).all() or np.any(values <= 0):
         return None
     returns = values[1:] / values[:-1] - 1
     downside = np.minimum(returns - RISK_FREE_DAILY, 0)
@@ -232,9 +240,9 @@ def _drawdown_curve(curve: list[dict]) -> list[dict]:
 
 
 def _series_risk(values: list[float]) -> dict:
-    if len(values) < 3 or any(value <= 0 for value in values):
-        return {"volatility": None, "max_drawdown": None, "sharpe": None, "downside_deviation": None}
     array = np.asarray(values, dtype=float)
+    if len(array) < 3 or not np.isfinite(array).all() or np.any(array <= 0):
+        return {"volatility": None, "max_drawdown": None, "sharpe": None, "downside_deviation": None}
     returns = array[1:] / array[:-1] - 1
     excess = returns - RISK_FREE_DAILY
     drawdown = array / np.maximum.accumulate(array) - 1

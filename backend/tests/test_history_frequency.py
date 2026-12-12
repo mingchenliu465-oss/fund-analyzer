@@ -89,7 +89,7 @@ def test_monotonic_fall_all_negative_full_drawdown():
     assert out["payback_5pct"]["unrecovered"] == 368
     assert out["payback_5pct"]["unrecovered_share"] == pytest.approx(1.0)
     assert out["payback_5pct"]["median_days"] is None  # 无回升样本，中位数不存在
-    assert out["payback_5pct"]["evidence"] == "足"  # 事件数 368 >= 30
+    assert out["payback_5pct"]["evidence"] == "不足"  # 已回升事件数 0 < 30
 
 
 # ---------------------------------------------------------------------------

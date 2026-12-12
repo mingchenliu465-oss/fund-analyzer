@@ -34,13 +34,15 @@ class FundListUnavailableError(RuntimeError):
 
 def _optional_float(value: Any) -> float | None:
     """Convert a source value without turning missing data into zero."""
+    from math import isfinite
+
     if value is None or pd.isna(value):
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return parsed if pd.notna(parsed) else None
+    return parsed if isfinite(parsed) else None
 
 
 def _optional_nav(value: Any) -> float | None:
@@ -683,11 +685,7 @@ def _optional_percent(value: Any) -> float | None:
     text = str(value).strip().replace("%", "").replace(",", "")
     if not text or text in ("nan", "<NA>", "None", "-", "--"):
         return None
-    try:
-        parsed = float(text)
-    except (TypeError, ValueError):
-        return None
-    return parsed if pd.notna(parsed) else None
+    return _optional_float(text)
 
 
 def _etf_registry() -> dict[str, dict[str, Any]]:

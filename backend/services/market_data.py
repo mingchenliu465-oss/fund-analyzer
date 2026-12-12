@@ -84,7 +84,9 @@ def normalize_price_frame(raw: pd.DataFrame, ticker: str, start: date, end: date
     frame["净值日期"] = pd.to_datetime(frame["净值日期"], errors="coerce")
     for column in (*OHLC_COLUMNS, "volume", "turnover"):
         if column in frame.columns:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").replace(
+                [float("inf"), float("-inf")], float("nan")
+            )
     frame = frame.dropna(subset=["净值日期", *OHLC_COLUMNS])
     frame = frame[(frame[OHLC_COLUMNS] > 0).all(axis=1)]
     frame = frame.drop_duplicates(subset=["净值日期"], keep="last").sort_values("净值日期")
@@ -252,6 +254,8 @@ def provider_registry_status() -> dict:
 
 def compare_history(primary: PriceHistory, secondary: PriceHistory) -> dict:
     """按真实共同日期比较收盘价；缺失日期只披露，绝不补齐。"""
+    from math import isfinite
+
     generated_at = utc_now()
     base = {
         "ticker": primary.ticker,
@@ -273,13 +277,17 @@ def compare_history(primary: PriceHistory, secondary: PriceHistory) -> dict:
 
     left = primary.frame.set_index("净值日期")
     right = secondary.frame.set_index("净值日期")
-    joined = left[["close"]].join(right[["close"]], how="inner", lsuffix="_primary", rsuffix="_secondary").dropna()
+    joined = left[["close"]].join(right[["close"]], how="inner", lsuffix="_primary", rsuffix="_secondary")
     left_dates, right_dates = set(left.index), set(right.index)
     rows: list[dict] = []
-    for day, row in joined.iterrows():
+    for day, row in joined.dropna().iterrows():
         first, second = float(row["close_primary"]), float(row["close_secondary"])
+        if not (isfinite(first) and isfinite(second)) or first <= 0 or second <= 0:
+            continue
         difference = second - first
         difference_pct = abs(difference) / first
+        if not isfinite(difference) or not isfinite(difference_pct):
+            continue
         status = "abnormal" if difference_pct >= 0.02 else "warning" if difference_pct >= 0.005 else "normal"
         rows.append(
             {
@@ -293,13 +301,17 @@ def compare_history(primary: PriceHistory, secondary: PriceHistory) -> dict:
         )
     rows.sort(key=lambda item: item["difference_pct"], reverse=True)
     max_difference = max((item["difference_pct"] for item in rows), default=None)
+    skipped = len(joined) - len(rows)
     overall = "normal"
-    if any(item["status"] == "abnormal" for item in rows):
+    if skipped or any(item["status"] == "abnormal" for item in rows):
         overall = "abnormal"
     elif any(item["status"] == "warning" for item in rows):
         overall = "warning"
     if joined.empty:
         overall = "missing"
+    note = "按共同日期比较未复权/同一口径收盘价；差异达到 0.5% 为警告、2% 为异常，只作为复核线索。最多列示差异最大的 20 条。"
+    if skipped:
+        note += f"有 {skipped} 个共同日期的收盘价或差异无效，按异常处理，未纳入差异统计。"
     return {
         **base,
         "status": overall,
@@ -308,7 +320,7 @@ def compare_history(primary: PriceHistory, secondary: PriceHistory) -> dict:
         "secondary_only_dates": len(right_dates - left_dates),
         "max_difference_pct": max_difference,
         "differences": rows[:20],
-        "note": "按共同日期比较未复权/同一口径收盘价；差异达到 0.5% 为警告、2% 为异常，只作为复核线索。最多列示差异最大的 20 条。",
+        "note": note,
     }
 
 

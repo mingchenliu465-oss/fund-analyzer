@@ -35,8 +35,14 @@ def clean_nav(raw: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
         return pd.DataFrame(columns=["净值日期", "累计净值"]), 0, 0
 
     frame = raw.copy()
-    frame["净值日期"] = pd.to_datetime(frame["净值日期"], errors="coerce")
-    frame["累计净值"] = pd.to_numeric(frame["累计净值"], errors="coerce")
+    dates = pd.to_datetime(frame["净值日期"], errors="coerce")
+    # 纯日期和带时刻的字符串混排时，按首行推断的格式可能漏掉有效观测。
+    if dates.isna().any():
+        dates = dates.fillna(pd.to_datetime(frame["净值日期"], format="mixed", errors="coerce"))
+    frame["净值日期"] = dates
+    frame["累计净值"] = pd.to_numeric(frame["累计净值"], errors="coerce").replace(
+        [float("inf"), float("-inf")], float("nan")
+    )
     invalid = int(
         (frame["净值日期"].isna() | frame["累计净值"].isna() | (frame["累计净值"] <= 0)).sum()
     )
@@ -73,6 +79,7 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
     today = as_of or datetime.now().date()
     raw = fund_service.nav_history(code)
     cleaned, duplicate_dates, invalid_records = clean_nav(raw)
+    cleaned = cleaned[cleaned["净值日期"] < pd.Timestamp(today + timedelta(days=1))]
 
     cutoff = None
     if period != ResearchPeriod.ALL:
@@ -99,7 +106,7 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
     if duplicate_dates:
         quality_notes.append(f"发现 {duplicate_dates} 条重复日期记录，保留最后一条。")
     if invalid_records:
-        quality_notes.append(f"剔除 {invalid_records} 条日期缺失或累计净值非正/缺失的记录。")
+        quality_notes.append(f"剔除 {invalid_records} 条日期缺失或累计净值非有限/非正/缺失的记录。")
     data_as_of = selected["净值日期"].iloc[-1].date() if sample_count else None
     stale = bool(data_as_of and (today - data_as_of).days > 10)
     if stale:
