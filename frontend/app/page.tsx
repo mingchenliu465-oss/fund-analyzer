@@ -8,6 +8,7 @@ import {
   ArrowRight,
   BarChart3,
   FileText,
+  History,
   PieChart,
   Scale,
   Search,
@@ -71,11 +72,26 @@ const quickLinks = [
     desc: "回顾收益与优化建议",
     icon: FileText,
   },
+];
+
+const researchLinks = [
   {
     href: "/compare",
     title: "基金对比",
-    desc: "多只基金横向比较",
+    desc: "通过指标表横向比较多只基金的历史表现与风险，支持导出 CSV。",
     icon: Scale,
+  },
+  {
+    href: "/backtest",
+    title: "诚实回测",
+    desc: "用历史数据检验投资策略，回测结果不代表未来收益。",
+    icon: History,
+  },
+  {
+    href: "/history-frequency",
+    title: "历史频率",
+    desc: "查看历史样本中各类结果的出现频率，历史频率不等于未来概率。",
+    icon: BarChart3,
   },
 ];
 
@@ -197,6 +213,28 @@ export default function HomePage() {
         </div>
       </header>
 
+      <section className="mt-8">
+        <h2 className="border-b border-foreground pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
+          V4 研究入口
+        </h2>
+        <div className="grid grid-cols-1 gap-px border border-t-0 border-border bg-border md:grid-cols-3">
+          {researchLinks.map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              className="group flex flex-col gap-2 bg-background p-4 transition-colors hover:bg-muted/40 sm:p-5"
+            >
+              <span className="flex items-center gap-2.5 text-base font-semibold" style={{ fontFamily: SERIF }}>
+                <item.icon className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+                {item.title}
+                <ArrowRight className="ml-auto h-4 w-4 text-muted-foreground transition-colors group-hover:text-foreground" />
+              </span>
+              <span className="text-sm leading-relaxed text-muted-foreground">{item.desc}</span>
+            </Link>
+          ))}
+        </div>
+      </section>
+
       {/* 快速入口：罫线账本条 */}
       <section className="mt-8">
         <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-3">
@@ -205,7 +243,7 @@ export default function HomePage() {
           </h2>
           <p className="text-xs text-muted-foreground">按功能进入</p>
         </div>
-        <div className="grid grid-cols-1 gap-px border border-t-0 border-border bg-border sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-px border border-t-0 border-border bg-border sm:grid-cols-2 lg:grid-cols-4">
           {quickLinks.map((item) => (
             <Link
               key={item.href}
