@@ -28,8 +28,9 @@ def _series(values, start="2023-01-02"):
 
 def test_known_answer_single_trade():
     # 前 302 天净值 2.00（窗口高点 2.00）；第 302 天（0 起）跌到 1.80，
-    # 回撤恰为 10%，阈值 10% 组合应在当天以 1.80 买入；之后涨到 2.16 平台。
-    values = [2.00] * 302 + [1.80] + [2.16] * 200
+    # 回撤恰为 10%，阈值 10% 组合在第 302 天收盘后确认信号，
+    # **下一交易日**（303）以 1.80 成交；之后涨到 2.16 平台。
+    values = [2.00] * 302 + [1.80, 1.80] + [2.16] * 200
     nav = _series(values)
     equity, trades = simulate_strategy(
         nav, threshold=0.10, hold=relativedelta(months=6), fees=FEES, eval_start_idx=250
@@ -37,7 +38,8 @@ def test_known_answer_single_trade():
     completed = [t for t in trades if t.sell_date is not None]
     assert len(completed) == 1
     trade = completed[0]
-    assert trade.buy_date == nav.index[302]
+    assert trade.signal_date == nav.index[302]
+    assert trade.buy_date == nav.index[303]
     assert trade.buy_nav == pytest.approx(1.80)
     assert trade.sell_nav == pytest.approx(2.16)
     # 手算：申购费 100000*0.15% = 150；份额 = 99850/1.80；卖出额 = 份额*2.16 = 119820.00
@@ -111,19 +113,21 @@ def test_fee_tier_function_boundaries():
 
 
 def test_short_hold_six_days_hits_15pct_redemption_fee():
-    # 用自然日序列保证持有天数精确为 6 天
+    # 用自然日序列保证持有天数精确为 6 天（自成交日起算）
     idx = pd.date_range("2024-01-01", periods=300, freq="D")
     nav = pd.Series(2.00, index=idx, dtype=float)
-    buy_day = pd.Timestamp("2024-03-04")
-    nav.loc[buy_day] = 1.80  # 回撤恰 10%，触发买入
-    nav.loc[buy_day + pd.Timedelta(days=1) :] = 1.98
+    signal_day = pd.Timestamp("2024-03-04")
+    nav.loc[signal_day] = 1.80  # 回撤恰 10%，收盘后确认信号
+    nav.loc[signal_day + pd.Timedelta(days=1)] = 1.80  # 次日成交价
+    nav.loc[signal_day + pd.Timedelta(days=2) :] = 1.98
     equity, trades = simulate_strategy(
         nav, threshold=0.10, hold=relativedelta(days=6), fees=FEES, eval_start_idx=10
     )
     completed = [t for t in trades if t.sell_date is not None]
     assert len(completed) == 1
     trade = completed[0]
-    assert trade.buy_date == buy_day
+    assert trade.signal_date == signal_day
+    assert trade.buy_date == signal_day + pd.Timedelta(days=1)
     assert trade.holding_days == 6
     # 手算：份额 = 99850/1.80；卖出额 = 份额*1.98 = 109835.00；费 = 1.5%
     gross = 99850 / 1.80 * 1.98
@@ -149,3 +153,40 @@ def test_never_trigger_degenerates_to_cash():
     strategy_return = equity.iloc[-1] / INITIAL_CASH - 1
     assert strategy_return == 0.0
     assert strategy_return > benchmark_return
+
+
+# ---------------------------------------------------------------------------
+# 信号时序：当日净值信号不得同净值成交（V4 第五批 4）
+# ---------------------------------------------------------------------------
+
+def test_signal_day_low_is_not_the_execution_price():
+    """信号日跌到位、次日反弹：只能按次日反弹价买入，买不到信号日低点。
+
+    旧口径同日同价成交会以 1.80 买入并吃到全部反弹——那是收盘后
+    才知道的信息按收盘价交易，不可实现且系统性美化策略。
+    """
+    values = [2.00] * 302 + [1.80] + [2.16] * 200
+    nav = _series(values)
+    equity, trades = simulate_strategy(
+        nav, threshold=0.10, hold=relativedelta(months=6), fees=FEES,
+        eval_start_idx=250,
+    )
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.signal_date == nav.index[302]
+    assert trade.buy_date == nav.index[303]
+    assert trade.buy_nav == pytest.approx(2.16)
+    # 信号日权益仍是现金，未提前持仓吃反弹。
+    assert equity.loc[nav.index[302]] == pytest.approx(INITIAL_CASH)
+
+
+def test_signal_on_final_day_produces_no_trade():
+    """信号落在样本最后一日：无下一交易日可执行，不得同日成交凑一笔。"""
+    values = [2.00] * 302 + [1.80]
+    nav = _series(values)
+    equity, trades = simulate_strategy(
+        nav, threshold=0.10, hold=relativedelta(months=6), fees=FEES,
+        eval_start_idx=250,
+    )
+    assert trades == []
+    assert (equity == INITIAL_CASH).all()

@@ -10,6 +10,14 @@
 - 每个买卖决策只使用决策日（含）当日及之前的数据；由
   tests/test_backtest_engine.py 的防未来函数测试守住：改动未来净值，
   此前的决策与权益必须逐点不变。
+- 信号时序（次日成交口径）：当日净值收盘后才公布，用当日净值算出
+  "回撤已达阈值"时，当日申购截止（15:00）早已过去，不可能再按
+  当日净值成交。旧口径信号日与成交日同日同价，等于用收盘后才知道
+  的信息按收盘价交易，是不可实现的前视偏差，且系统性偏向策略
+  （专挑跌到位那天的低价买入）。故买入信号在信号日收盘后产生、
+  下一交易日净值成交；仅在报告里标注偏差而不改口径，数字本身
+  仍然偏，标注不能替代修正。卖出到期日买入时已定、基准买入日
+  预先固定，两者都可在截止前下单按当日净值成交，无此偏差。
 - 收益一律走累计净值（经 fund_service.total_return_series 把关）：单位净值
   在除息日会被扣掉分红，用它回测等于把分红误算成亏损。
 """
@@ -59,10 +67,11 @@ class FeeModel:
 
 @dataclass
 class Trade:
-    buy_date: pd.Timestamp
+    buy_date: pd.Timestamp  # 成交日（信号日的下一交易日）
     buy_nav: float
     shares: float
     buy_fee: float
+    signal_date: pd.Timestamp | None = None  # 信号日（收盘后才确认触发）
     sell_date: pd.Timestamp | None = None
     sell_nav: float | None = None
     sell_fee: float | None = None
@@ -71,6 +80,10 @@ class Trade:
 
     def to_dict(self) -> dict:
         return {
+            "signal_date": (
+                self.signal_date.strftime("%Y-%m-%d")
+                if self.signal_date is not None else None
+            ),
             "buy_date": self.buy_date.strftime("%Y-%m-%d"),
             "buy_nav": round(self.buy_nav, 4),
             "sell_date": self.sell_date.strftime("%Y-%m-%d") if self.sell_date is not None else None,
@@ -95,9 +108,13 @@ def simulate_strategy(
 
     因果性：i 日的信号只用 nav[:i+1]（回撤窗口为含当日在内的近 LOOKBACK_DAYS
     日最高累计净值）；卖出判定用当日净值与买入时已定下的到期日。
-    同一日先判定到期卖出、卖出后当日不再买入。评估段之前的数据只用于窗口
-    预热。返回（逐日权益 Series，交易列表）；期末未卖出的仓位记为 open 交易，
-    权益按最后净值盯市，不计赎回费。
+    买入执行在信号日的**下一交易日**：i 日净值收盘后才公布，确认
+    触发时当日申购截止已过，只能下一交易日按其净值成交（见模块
+    docstring 的信号时序论证）。信号落在样本最后一日则无下一交易日
+    可执行，不产生交易。卖出到期日预先已知，可在截止前下单按当日
+    净值成交。同一日先判定到期卖出、卖出后当日不再产生买入信号。
+    评估段之前的数据只用于窗口预热。返回（逐日权益 Series，交易列表）；
+    期末未卖出的仓位记为 open 交易，权益按最后净值盯市，不计赎回费。
     """
     dates = nav.index
     values = nav.to_numpy(dtype=float)
@@ -105,6 +122,7 @@ def simulate_strategy(
     shares = 0.0
     open_trade: Trade | None = None
     sell_on_or_after: pd.Timestamp | None = None
+    pending_signal_date: pd.Timestamp | None = None
     equity: dict[pd.Timestamp, float] = {}
     trades: list[Trade] = []
 
@@ -128,17 +146,24 @@ def simulate_strategy(
             sell_on_or_after = None
             shares = 0.0
             sold_today = True
-        if open_trade is None and not sold_today:
+        if open_trade is None and pending_signal_date is not None:
+            # 昨日收盘后确认的信号，今日按今日净值成交——无论今日
+            # 是否仍满足阈值（下单时并不知道今日净值）。
+            buy_fee = cash * fees.subscription_rate
+            shares = (cash - buy_fee) / price
+            open_trade = Trade(
+                buy_date=today, buy_nav=price, shares=shares, buy_fee=buy_fee,
+                signal_date=pending_signal_date,
+            )
+            sell_on_or_after = today + hold
+            cash = 0.0
+            pending_signal_date = None
+        if open_trade is None and pending_signal_date is None and not sold_today:
             window = values[max(0, i - LOOKBACK_DAYS + 1) : i + 1]
             peak = float(window.max()) if len(window) else 0.0
             if peak > 0 and price <= peak * (1.0 - threshold):
-                buy_fee = cash * fees.subscription_rate
-                shares = (cash - buy_fee) / price
-                open_trade = Trade(
-                    buy_date=today, buy_nav=price, shares=shares, buy_fee=buy_fee
-                )
-                sell_on_or_after = today + hold
-                cash = 0.0
+                # 只登记信号，不成交：当日净值此刻才刚公布。
+                pending_signal_date = today
         equity[today] = cash + shares * price
 
     if open_trade is not None:
@@ -151,7 +176,9 @@ def simulate_buy_and_hold(
 ) -> pd.Series:
     """主基准：样本外段第一天以当日净值买入并持有到期末。
 
-    只在买入时扣一次申购费；期末仍持有，不扣赎回费（报告披露中注明）。
+    买入日预先固定、不依赖当日净值信息，可在截止前下单按当日净值
+    成交，与策略信号的次日成交不矛盾。只在买入时扣一次申购费；
+    期末仍持有，不扣赎回费（报告披露中注明）。
     """
     start_price = float(nav.iloc[eval_start_idx])
     shares = INITIAL_CASH * (1.0 - fees.subscription_rate) / start_price
@@ -259,7 +286,7 @@ def run_backtest(
         f"费用-赎回费（持有 ≥7 日）{fees.redemption_rate_after_7d:.2%}：{REDEMPTION_ASSUMED_LABEL}。",
         "费用-基准：买入持有基准只在买入时扣一次申购费，期末仍持有、未扣赎回费。",
         "幸存者偏差：本工具只验证单只存续基金，未使用包含已清盘基金的历史基金池，幸存者偏差未消除；结论不可外推为全市场策略结论。",
-        "成交简化：真实申购赎回存在确认日（T+1）与到账时滞，本回测按决策日当日净值成交，未做 T+1 确认模拟。",
+        "成交时序：买入信号用当日净值判定、收盘后才确认，故按下一交易日净值成交（信号日与成交日在交易明细中分别列示）；信号落在样本最后一日则不成交。卖出到期日与基准买入日预先固定，按当日净值成交。申购确认（T+1）与赎回到账时滞未模拟，其不改变成交净值口径。",
         "指数说明：主基准为买入并持有同一只基金。指数多为价格口径、不含分红，用作基准会系统性低估基准收益，故不作为主基准。",
         FIXED_DISCLAIMER,
     ]
@@ -422,11 +449,11 @@ def render_report_markdown(report: dict) -> str:
         lines.append("交易明细：")
         lines.append("")
         if c["trades"]:
-            lines.append("| 买入日 | 买入净值 | 卖出日 | 卖出净值 | 持有天数 | 买入费 | 卖出费 | 本笔收益 | 状态 |")
-            lines.append("|---|---|---|---|---|---|---|---|---|")
+            lines.append("| 信号日 | 买入日（次日成交） | 买入净值 | 卖出日 | 卖出净值 | 持有天数 | 买入费 | 卖出费 | 本笔收益 | 状态 |")
+            lines.append("|---|---|---|---|---|---|---|---|---|---|")
             for t in c["trades"]:
                 lines.append(
-                    f"| {t['buy_date']} | {t['buy_nav']:.4f} | {t['sell_date'] or '—'} | "
+                    f"| {t.get('signal_date') or '—'} | {t['buy_date']} | {t['buy_nav']:.4f} | {t['sell_date'] or '—'} | "
                     f"{t['sell_nav'] if t['sell_nav'] is not None else '—'} | {t['holding_days'] if t['holding_days'] is not None else '—'} | "
                     f"{t['buy_fee']:.2f} | {t['sell_fee'] if t['sell_fee'] is not None else '—'} | "
                     f"{_pct(t['return_pct'])} | {'未平仓' if t['open'] else '已完成'} |"
