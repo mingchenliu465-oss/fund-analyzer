@@ -143,8 +143,8 @@ def test_save_upsert_only_newer_capture_overwrites(monkeypatch):
     from datetime import datetime, timezone
 
     conn = _FakeConn()
-    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY", False)
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "test-db"))
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
     captured = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
     snapshot_store.save("rankings", {"items": []}, captured_at=captured)
 
@@ -169,7 +169,8 @@ def test_load_all_prefers_captured_at_as_generation_time(monkeypatch):
         ("rankings", {"items": []}, written, captured),
         ("holdings:000001", {"items": []}, written, None),  # 旧行无 captured_at
     ])
-    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "test-db"))
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
     data = snapshot_store.load_all()
     assert data["rankings"]["updated_at"] == captured.isoformat()
     assert data["rankings"]["captured_at"] == captured.isoformat()
@@ -177,13 +178,64 @@ def test_load_all_prefers_captured_at_as_generation_time(monkeypatch):
     assert data["holdings:000001"]["captured_at"] is None
 
 
-def test_load_all_commits_schema_ddl_before_marking_ready(monkeypatch):
-    """load_all 先行时 DDL 必须提交，否则关连接回滚补列而就绪标记已置位，
-    后续 save 跳过补列、INSERT 引用不存在的 captured_at 永久失败。"""
+def _ddl_count(conn):
+    return sum(1 for sql, _ in conn.executed if "ADD COLUMN IF NOT EXISTS" in sql)
+
+
+def test_schema_ensure_is_per_database_across_rotation(monkeypatch):
+    """轮换到新库（新连接串）必须重新建表补列；同一库不重复跑 DDL。
+
+    旧实现进程级单标志：旧库确保过后，新库（旧 schema/空库）的补列
+    被跳过，读写因缺列/缺表静默失败直到进程重启。
+    """
+    old_conn, new_conn = _FakeConn(), _FakeConn()
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    current = {"conn": old_conn, "key": "db-old"}
+    monkeypatch.setattr(
+        snapshot_store, "_connect", lambda: (current["conn"], current["key"])
+    )
+
+    snapshot_store.save("rankings", {"items": []})
+    snapshot_store.save("rankings", {"items": []})
+    assert _ddl_count(old_conn) == 1  # 同库只确保一次
+
+    # 轮换：连接串变了，新库重新确保。
+    current.update(conn=new_conn, key="db-new")
+    snapshot_store.save("rankings", {"items": []})
+    assert _ddl_count(new_conn) == 1
+    assert any("CREATE TABLE IF NOT EXISTS" in s for s, _ in new_conn.executed)
+
+
+def test_schema_ensure_reruns_after_failure_same_database(monkeypatch):
+    """同一连接串背后的库被重建：一次失败后标记失效，下次重新补列自愈。"""
+    conn = _FakeConn()
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "db-1"))
+    snapshot_store.save("rankings", {"items": []})
+    assert _ddl_count(conn) == 1
+
+    # 库被重建后 INSERT 因缺表失败一次。
+    real_execute = _FakeCursor.execute
+    state = {"fail_once": True}
+
+    def flaky_execute(self, sql, params=None):
+        if state["fail_once"] and sql.startswith("INSERT INTO fa_snapshots"):
+            state["fail_once"] = False
+            raise RuntimeError('relation "fa_snapshots" does not exist')
+        return real_execute(self, sql, params)
+
+    monkeypatch.setattr(_FakeCursor, "execute", flaky_execute)
+    snapshot_store.save("rankings", {"items": []})  # 失败被吞，但标记失效
+    snapshot_store.save("rankings", {"items": []})  # 重新确保后成功
+    assert _ddl_count(conn) == 2
+
+
+def test_load_all_commits_ddl_before_marking_ready(monkeypatch):
+    """load 路径建表/补列必须提交：否则关连接回滚 DDL 却已标记就绪。"""
     conn = _FakeConn(rows=[])
-    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY", False)
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "db-load"))
     assert snapshot_store.load_all() == {}
-    assert any("ADD COLUMN IF NOT EXISTS captured_at" in s for s, _ in conn.executed)
+    assert _ddl_count(conn) == 1
     assert conn.committed
-    assert snapshot_store._SCHEMA_READY is True
+    assert "db-load" in snapshot_store._SCHEMA_READY_KEYS

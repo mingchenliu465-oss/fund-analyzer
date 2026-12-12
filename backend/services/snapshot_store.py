@@ -9,6 +9,7 @@ sectors:{code}）落到一张 fa_snapshots 表里，启动预热时再灌回内�
 故障影响主流程。连接串只从环境变量读，不写进代码。
 """
 
+import hashlib
 import logging
 import os
 import threading
@@ -28,40 +29,47 @@ _CAPTURED_AT_DDL = (
 )
 
 
-_SCHEMA_READY = False
+# schema 已确保的库集合，按连接串哈希记账（不保存连接串原文）。
+# 旧实现是进程级单个布尔标志：快照库轮换（Neon 到期换新库、连接串
+# 在进程存活期间被更新）后，新库可能是旧 schema（无 captured_at 列）
+# 甚至空库，但标志仍为 True，补列被跳过，此后每次读写都因缺列/缺表
+# 静默失败，直到进程重启。按库记账后，轮换到新连接串会重新确保；
+# 同一连接串背后的库被重建时，读写失败会把该库标记失效（见
+# load_all/save 的 except），下一次调用重新补列，自愈而非永久坏死。
+_SCHEMA_READY_KEYS: set[str] = set()
 _SCHEMA_LOCK = threading.Lock()
 
 
-def _ensure_schema(cur, conn) -> None:
-    # ALTER 即使列已存在也要拿表锁，只在进程内首次读写时执行一次；
-    # 服务重启（或快照库轮换后新进程）会重新确保。DDL 必须先提交
-    # 再标记就绪：load_all 若只执行不提交，关连接时 ALTER 会被
-    # 回滚，而就绪标记已置位，后续 save 跳过补列、INSERT 引用
-    # 不存在的 captured_at 将永久失败。锁保证并发首次读写只有一个
-    # 线程执行 DDL，其余线程等它提交后再继续。
-    global _SCHEMA_READY
-    if _SCHEMA_READY:
-        return
+def _database_key(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def _ensure_schema(cur, conn, database_key: str) -> None:
+    # ALTER 即使列已存在也要拿表锁，故每个库在进程内只确保一次；
+    # 但确保动作本身幂等（IF NOT EXISTS），标记失效后可安全重跑。
     with _SCHEMA_LOCK:
-        if _SCHEMA_READY:
+        if database_key in _SCHEMA_READY_KEYS:
             return
         cur.execute(_TABLE_DDL)
         cur.execute(_CAPTURED_AT_DDL)
+        # DDL 必须先提交再标记就绪：Postgres DDL 在事务内，旧实现
+        # load_all 路径从不 commit、关连接即回滚建表/补列，却已把
+        # 进程标志置 True，后续 save 跳过确保直接写不存在的表。
         conn.commit()
-        _SCHEMA_READY = True
+        _SCHEMA_READY_KEYS.add(database_key)
 
 
 def _connect():
-    """返回一个短超时连接；未配置或驱动不可用时返回 None。"""
+    """返回 (短超时连接, 库标识)；未配置或驱动不可用时返回 (None, None)。"""
     url = os.environ.get("SNAPSHOT_DATABASE_URL")
     if not url:
-        return None
+        return None, None
     try:
         import psycopg
     except ImportError:
         logger.warning("snapshot store disabled: psycopg not installed")
-        return None
-    return psycopg.connect(url, connect_timeout=5)
+        return None, None
+    return psycopg.connect(url, connect_timeout=5), _database_key(url)
 
 
 def load_all() -> dict[str, dict[str, Any]]:
@@ -72,12 +80,13 @@ def load_all() -> dict[str, dict[str, Any]]:
     让旧快照继续冒充 fresh（2026-12-11 审计发现）。任何失败返回空 dict。
     """
     conn = None
+    database_key = None
     try:
-        conn = _connect()
+        conn, database_key = _connect()
         if conn is None:
             return {}
         with conn.cursor() as cur:
-            _ensure_schema(cur, conn)
+            _ensure_schema(cur, conn, database_key)
             cur.execute(
                 "SELECT key, payload, updated_at, captured_at FROM fa_snapshots"
             )
@@ -92,6 +101,10 @@ def load_all() -> dict[str, dict[str, Any]]:
                 }
             return result
     except Exception as exc:
+        # 失败可能是库已被轮换/重建（表或列消失）：失效该库的就绪
+        # 标记，下一次调用重新建表补列，而不是永久静默失败。
+        if database_key is not None:
+            _SCHEMA_READY_KEYS.discard(database_key)
         logger.warning("snapshot load_all failed: %s", exc)
         return {}
     finally:
@@ -117,14 +130,15 @@ def save(
     # 默认采集时刻在建连之前定格，连接耗时不进版本比较。
     captured = captured_at or datetime.now(timezone.utc)
     conn = None
+    database_key = None
     try:
-        conn = _connect()
+        conn, database_key = _connect()
         if conn is None:
             return
         from psycopg.types.json import Jsonb
 
         with conn.cursor() as cur:
-            _ensure_schema(cur, conn)
+            _ensure_schema(cur, conn, database_key)
             cur.execute(
                 # updated_at 保持"实际写入时刻"语义（now()），版本比较
                 # 只看 captured_at；严格 > 保证同版本不互覆。
@@ -141,6 +155,8 @@ def save(
             )
         conn.commit()
     except Exception as exc:
+        if database_key is not None:
+            _SCHEMA_READY_KEYS.discard(database_key)
         logger.warning("snapshot save failed for %s: %s", key, exc)
     finally:
         if conn is not None:
