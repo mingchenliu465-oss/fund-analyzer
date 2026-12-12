@@ -33,6 +33,16 @@ def get_portfolio_insights(period: str = "1M"):
     return portfolio_service.insights(period)
 
 
+@router.get("/audit-log")
+def get_audit_log(holding_id: int | None = None, limit: int = 100):
+    """交易变更审计日志（最新在前）：增/删/改/卖出逐笔 before/after 留痕。
+
+    删除的持仓在 holdings 里已不存在，但审计行保留，可按 holding_id 查回
+    被删交易的完整状态。limit 上限 500。
+    """
+    return {"items": portfolio_service.list_holding_audit_log(holding_id, limit)}
+
+
 @router.get("/holdings", response_model=list[HoldingItem])
 def list_holdings(include_sold: bool = False):
     return portfolio_service.list_holdings(include_sold=include_sold)

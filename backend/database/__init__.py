@@ -48,6 +48,26 @@ def init_db() -> None:
             profit_rate REAL NOT NULL DEFAULT 0,
             created_at  TEXT DEFAULT (datetime('now','localtime'))
         );
+
+        -- 交易变更审计日志：持仓增/删/改/卖出逐笔留痕（before/after 全行快照）。
+        -- holding_id 故意不设外键：持仓被硬删除后，审计行必须保留，
+        -- 否则"删掉一笔交易"恰好会把自己的证据一起删掉。
+        -- 审计行与持仓变更在同一事务写入（见 portfolio_service），
+        -- 不存在"交易改了但没留痕"的窗口。部署前已发生的删改不在
+        -- 本表覆盖范围内，对账披露必须如实说明这一边界。
+        CREATE TABLE IF NOT EXISTS holding_audit_log (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            holding_id  INTEGER NOT NULL,
+            action      TEXT NOT NULL
+                        CHECK (action IN ('create', 'drip_create', 'update', 'delete', 'sell')),
+            before_json TEXT,
+            after_json  TEXT,
+            recorded_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_holding_audit_holding
+            ON holding_audit_log(holding_id, id);
+        CREATE INDEX IF NOT EXISTS idx_holding_audit_recorded
+            ON holding_audit_log(recorded_at, id);
     """)
     columns = {
         row["name"]

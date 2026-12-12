@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import math
 import statistics
@@ -43,6 +44,82 @@ def _serialized_write(func):
 
 def _row_to_dict(row: Any) -> dict:
     return dict(row) if row else {}
+
+
+# ---------------------------------------------------------------------------
+# 交易变更审计日志
+# ---------------------------------------------------------------------------
+# 持仓表是可变状态：删除是硬删除、修改是覆盖、卖出是改字段。只看现存
+# 记录时，"区间内买入又删掉"与"从未买过"长得一模一样，组合收益对账
+# 只能靠快照成本差间接猜测，且同日增删/金额相抵时猜不出来。审计日志
+# 把每次变更的 before/after 全行快照与变更本身写进同一事务：要么
+# 变更与留痕一起提交，要么一起回滚，不存在改了没留痕的窗口。
+# 审计写入失败必须让整个写操作失败——宁可这次改不了，也不能产生
+# 一笔无痕变更（快照刷新失败可容忍，审计失败不可容忍，语义不同）。
+
+_AUDIT_ACTIONS = ("create", "drip_create", "update", "delete", "sell")
+
+# 影响现金流/成本对账的关键字段：这些字段被改，历史区间收益口径就变了。
+# fund_name/fund_type/notes 不在内——改备注不该让区间收益判不可用。
+_AUDIT_KEY_FIELDS = (
+    "fund_code", "buy_date", "buy_amount", "buy_nav", "shares", "fee",
+    "is_sold", "sell_date", "sell_amount", "sell_amount_auto", "sell_nav",
+)
+
+
+def _record_audit(
+    conn: Any,
+    action: str,
+    before: dict | None,
+    after: dict | None,
+) -> None:
+    """在调用方的事务内写一条审计行。before/after 为 holdings 全行 dict。"""
+    if action not in _AUDIT_ACTIONS:
+        raise ValueError(f"unknown audit action: {action}")
+    holding_id = (after or before or {}).get("id")
+    if holding_id is None:
+        raise ValueError("audit log requires a holding id")
+    conn.execute(
+        "INSERT INTO holding_audit_log (holding_id, action, before_json, after_json) "
+        "VALUES (?, ?, ?, ?)",
+        [
+            int(holding_id),
+            action,
+            json.dumps(before, ensure_ascii=False, sort_keys=True) if before else None,
+            json.dumps(after, ensure_ascii=False, sort_keys=True) if after else None,
+        ],
+    )
+
+
+def list_holding_audit_log(
+    holding_id: int | None = None, limit: int = 100
+) -> list[dict]:
+    """读取审计日志（最新在前）。before/after 还原为 dict 或 None。"""
+    limit = max(1, min(int(limit), 500))
+    conn = get_connection()
+    try:
+        if holding_id is None:
+            rows = conn.execute(
+                "SELECT id, holding_id, action, before_json, after_json, recorded_at "
+                "FROM holding_audit_log ORDER BY id DESC LIMIT ?",
+                [limit],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, holding_id, action, before_json, after_json, recorded_at "
+                "FROM holding_audit_log WHERE holding_id = ? ORDER BY id DESC LIMIT ?",
+                [holding_id, limit],
+            ).fetchall()
+    finally:
+        conn.close()
+    result = []
+    for row in rows:
+        entry = _row_to_dict(row)
+        for key in ("before_json", "after_json"):
+            raw = entry.pop(key)
+            entry[key.removesuffix("_json")] = json.loads(raw) if raw else None
+        result.append(entry)
+    return result
 
 
 def _calc_auto_sell_amount(shares: float, sell_nav: float) -> float:
@@ -409,16 +486,17 @@ def _enrich_holding(row: dict) -> HoldingItem:
 @_serialized_write
 def add_holding(data: HoldingCreate) -> HoldingItem:
     fund_name = _resolve_fund_name(data.fund_code, data.fund_name)
-    conn = get_connection()
-    cur = conn.execute(
-        """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        [data.fund_code, fund_name, data.fund_type, data.buy_date,
-         data.buy_amount, data.buy_nav, data.shares, data.fee, data.notes],
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]).fetchone()
-    conn.close()
+    with closing(get_connection()) as conn, conn:
+        cur = conn.execute(
+            """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [data.fund_code, fund_name, data.fund_type, data.buy_date,
+             data.buy_amount, data.buy_nav, data.shares, data.fee, data.notes],
+        )
+        row = conn.execute(
+            "SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]
+        ).fetchone()
+        _record_audit(conn, "create", None, _row_to_dict(row))
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
@@ -460,20 +538,28 @@ def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
             return None
         if updated == 0:
             raise ValueError("Holding already sold")
+        _record_audit(
+            conn, "sell", _row_to_dict(existing), _row_to_dict(row)
+        )
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
 
 @_serialized_write
 def delete_holding(holding_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.execute("DELETE FROM holdings WHERE id = ?", [holding_id])
-    conn.commit()
-    conn.close()
-    deleted = cur.rowcount > 0
-    if deleted:
-        _record_snapshot_after_write()
-    return deleted
+    with closing(get_connection()) as conn, conn:
+        # 先在写锁内读出全行再删：审计的 before 必须是被删那一刻的
+        # 真实状态，删完再读就什么都读不到了。
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM holdings WHERE id = ?", [holding_id]
+        ).fetchone()
+        if existing is None:
+            return False
+        conn.execute("DELETE FROM holdings WHERE id = ?", [holding_id])
+        _record_audit(conn, "delete", _row_to_dict(existing), None)
+    _record_snapshot_after_write()
+    return True
 
 
 @_serialized_write
@@ -487,6 +573,7 @@ def update_holding(holding_id: int, data: HoldingCreate) -> HoldingItem | None:
         existing = read_holding()
         if existing is None:
             return None
+        before = _row_to_dict(existing)
 
         fund_name = None
         if not existing["is_sold"]:
@@ -503,6 +590,8 @@ def update_holding(holding_id: int, data: HoldingCreate) -> HoldingItem | None:
                 existing = read_holding()
                 if existing is None:
                     return None
+                # 本次实际修改的 before 是重读到的状态，不是最初那行。
+                before = _row_to_dict(existing)
 
         if existing["is_sold"]:
             if (
@@ -530,6 +619,7 @@ def update_holding(holding_id: int, data: HoldingCreate) -> HoldingItem | None:
         row = read_holding()
         if row is None:
             return None
+        _record_audit(conn, "update", before, _row_to_dict(row))
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
@@ -1463,6 +1553,7 @@ def auto_drip(data: DripCreate) -> dict:
                      data.amount, nav, shares, data.fee, notes, drip_key],
                 )
                 row = conn.execute("SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]).fetchone()
+                _record_audit(conn, "drip_create", None, _row_to_dict(row))
                 created.append(_holding_no_nav(_row_to_dict(row)))
             conn.commit()
         except Exception as exc:
@@ -1590,17 +1681,22 @@ def _load_cash_flow_records() -> list[dict]:
         conn.close()
 
 
-def _load_history_and_cash_flows(period: str) -> tuple[list[dict], list[dict] | None]:
-    """同一连接同一读事务内取快照与交易记录，避免并发写造成混读。
+def _load_history_and_cash_flows(
+    period: str,
+) -> tuple[list[dict], list[dict] | None, list[dict]]:
+    """同一连接同一读事务内取快照、交易记录与审计日志，避免并发写造成混读。
 
     快照与现金流必须来自同一时点状态：分开读时，并发卖出+买入可能让
-    旧快照配上新交易记录，成本对账仍通过但收益被算错。
+    旧快照配上新交易记录，成本对账仍通过但收益被算错。审计日志同理：
+    它是对账检删改的证据，必须与被核对的记录来自同一时点。
     """
     with _WRITE_SNAPSHOT_LOCK:
         return _load_history_and_cash_flows_locked(period)
 
 
-def _load_history_and_cash_flows_locked(period: str) -> tuple[list[dict], list[dict] | None]:
+def _load_history_and_cash_flows_locked(
+    period: str,
+) -> tuple[list[dict], list[dict] | None, list[dict]]:
     days = {"1W": 7, "1M": 30, "3M": 90, "1Y": 365}.get(period.upper())
     cutoff = (datetime.now() - timedelta(days=days)).date().isoformat() if days else None
     conn = get_connection()
@@ -1627,6 +1723,7 @@ def _load_history_and_cash_flows_locked(period: str) -> tuple[list[dict], list[d
             }
             for row in rows
         ]
+        audit_events: list[dict] = []
         try:
             records = [
                 _row_to_dict(row)
@@ -1635,13 +1732,27 @@ def _load_history_and_cash_flows_locked(period: str) -> tuple[list[dict], list[d
                     "FROM holdings"
                 ).fetchall()
             ]
+            # 审计日志读不出来 = 无法核实删改，现金流一并判不可用，
+            # 不能退回"只看现存记录"的旧口径假装核对过。
+            for row in conn.execute(
+                "SELECT holding_id, action, before_json, after_json, recorded_at "
+                "FROM holding_audit_log ORDER BY id ASC"
+            ).fetchall():
+                audit_events.append({
+                    "holding_id": row["holding_id"],
+                    "action": row["action"],
+                    "before": json.loads(row["before_json"]) if row["before_json"] else None,
+                    "after": json.loads(row["after_json"]) if row["after_json"] else None,
+                    "recorded_at": row["recorded_at"],
+                })
         except Exception:
             # 快照已成功读出：保留历史趋势，只把现金流标记为不可用，
             # 不能误报成快照不足、也不能丢弃可用历史。
             logger.exception("portfolio insight cash flow lookup failed")
             records = None
+            audit_events = []
         conn.execute("COMMIT")
-        return points, records
+        return points, records, audit_events
     except Exception:
         try:
             conn.execute("ROLLBACK")
@@ -1652,8 +1763,118 @@ def _load_history_and_cash_flows_locked(period: str) -> tuple[list[dict], list[d
         conn.close()
 
 
-def _calculate_portfolio_return(points: list[dict], records: list[dict] | None) -> dict:
-    """以写操作后的首末快照为界，按自然日计算 Modified Dietz 收益率。"""
+def _audit_conflict(
+    audit_events: list[dict], start: datetime, end: datetime
+) -> str | None:
+    """审计日志是否证明区间 [start, end] 的快照与现存记录口径不一致。
+
+    快照是写操作当时状态的估值，现金流却按现存记录的交易日期重算。
+    以下变更会让两者对不上，且成本对账可能因金额相抵而漏检，故直接
+    依据审计留痕拦截（返回原因）而不是猜：
+
+    - 删除：记录时刻在首快照之后、且被删批次与区间相关（买入不晚于
+      末快照、且不是首快照前已全部卖出的批次）。现存记录里它已消失，
+      现金流会把它当成从未发生，但区间内快照曾经包含它。
+    - 修改关键字段（代码/日期/金额/份额/费用/卖出信息）：同上，
+      快照按旧值估值、现金流按新值计算。
+    - 卖出但卖出日不在区间内（倒签到首快照前、或卖出日晚于末快照
+      却已录入）、或卖出在末快照之后才录入而卖出日在区间内：
+      末/首快照包含的是未卖状态，现金流却按已卖计算。
+    正常情形不拦截：区间内录入且卖出日在区间内的卖出、只改
+    名称/类型/备注的修改、首快照之前已完成的变更（快照已反映新状态）。
+    审计日志部署前发生的删改不在覆盖内——那部分仍靠成本对账兜底，
+    披露文案必须保留这一边界，不得宣称"全部可检"。
+    """
+
+    def state_relevant(state: object) -> bool:
+        if not isinstance(state, dict):
+            return False
+        buy = _insight_date(state.get("buy_date"))
+        if buy is None or buy > end:
+            return False
+        if state.get("is_sold"):
+            sell = _insight_date(state.get("sell_date"))
+            if sell is not None and sell <= start:
+                return False  # 首快照前已全部卖出，不跨越区间
+        return True
+
+    for event in audit_events:
+        if not isinstance(event, dict):
+            return "组合交易审计日志记录无效，无法核实删改。"
+        recorded = _insight_date(str(event.get("recorded_at") or "")[:10])
+        if recorded is None:
+            return "组合交易审计日志时间无效，无法核实删改。"
+        if recorded <= start:
+            continue  # 首快照已反映该变更后的状态
+        action = event.get("action")
+        before, after = event.get("before"), event.get("after")
+        if action == "delete":
+            if state_relevant(before):
+                return (
+                    "组合审计日志显示区间内有交易被删除"
+                    f"（持仓 #{event.get('holding_id')}，{recorded.date()} 删除），"
+                    "快照曾包含该交易而现存记录已无此笔，区间收益不可靠。"
+                )
+        elif action == "update":
+            if not (state_relevant(before) or state_relevant(after)):
+                continue
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                return "组合交易审计日志记录无效，无法核实删改。"
+            changed = [
+                field for field in _AUDIT_KEY_FIELDS
+                if before.get(field) != after.get(field)
+            ]
+            if changed:
+                return (
+                    "组合审计日志显示区间内有交易关键字段被修改"
+                    f"（持仓 #{event.get('holding_id')}，{recorded.date()} 修改"
+                    f" {'/'.join(changed)}），快照按旧值估值而现金流按新值计算，"
+                    "区间收益不可靠。"
+                )
+        elif action == "sell":
+            # 相关性看卖出前状态：倒签卖出的 after 已是"首快照前卖出"，
+            # 只看 after 会把恰恰要拦截的倒签过滤掉。
+            if not (state_relevant(before) or state_relevant(after)):
+                continue
+            sell = _insight_date(
+                after.get("sell_date") if isinstance(after, dict) else None
+            )
+            if sell is None:
+                return "组合交易审计日志记录无效，无法核实删改。"
+            if sell <= start or sell > end or recorded > end:
+                return (
+                    "组合审计日志显示有卖出录入时刻与卖出日跨越区间边界"
+                    f"（持仓 #{event.get('holding_id')}，卖出日 {sell.date()}、"
+                    f"{recorded.date()} 录入），快照与现金流口径不一致，"
+                    "区间收益不可靠。"
+                )
+        elif action in ("create", "drip_create"):
+            # 补录拦截已由 created_at 校验覆盖；审计侧只补一种情形：
+            # 末快照之后补录、买入日在区间内（created_at 缺失时兜底）。
+            if recorded > end and state_relevant(after):
+                buy = _insight_date(after.get("buy_date")) if isinstance(after, dict) else None
+                if buy is not None and start < buy <= end:
+                    return (
+                        "组合审计日志显示末快照之后补录了区间内买入"
+                        f"（持仓 #{event.get('holding_id')}，{recorded.date()} 录入），"
+                        "末快照未包含该现金流，区间收益不可靠。"
+                    )
+        else:
+            return "组合交易审计日志记录无效，无法核实删改。"
+    return None
+
+
+def _calculate_portfolio_return(
+    points: list[dict],
+    records: list[dict] | None,
+    audit_events: list[dict] | None = None,
+) -> dict:
+    """以写操作后的首末快照为界，按自然日计算 Modified Dietz 收益率。
+
+    audit_events 为 None 表示调用方没有审计信息（旧调用/单元构造），
+    退回仅靠成本对账的旧口径；传入列表（含空列表）表示已核对审计
+    日志，删改按 _audit_conflict 的规则拦截。
+    """
     from decimal import Decimal
 
     def amount(value: object) -> Decimal | None:
@@ -1681,6 +1902,10 @@ def _calculate_portfolio_return(points: list[dict], records: list[dict] | None) 
         return unavailable("组合区间内不足两条估值快照。")
     if start is None or end is None or start >= end:
         return unavailable("组合首末快照日期无效或未跨日。")
+    if audit_events is not None:
+        conflict = _audit_conflict(audit_events, start, end)
+        if conflict is not None:
+            return unavailable(conflict)
 
     net = weighted_days = cost_delta = gross_buys = gross_proceeds = Decimal(0)
     count = 0
@@ -2048,13 +2273,18 @@ def insights(period: str = "1M") -> dict:
     elif overlap_status != "available":
         risk_notes.append("暂未取得至少两只基金的真实季报十大持仓，无法可靠判断底层重叠。")
 
+    audit_events: list[dict] | None = None
     try:
-        history_points, records = _load_history_and_cash_flows(period)
+        loaded = _load_history_and_cash_flows(period)
+        history_points, records = loaded[0], loaded[1]
+        # 旧测试替身只返回二元组：无审计信息时传 None 走旧口径，
+        # 不把"没查审计"冒充成"审计无冲突"（空列表）。
+        audit_events = loaded[2] if len(loaded) > 2 else None
     except Exception:
         logger.exception("portfolio insight history/cash flow lookup failed")
         history_points, records = [], None
     history = _build_history_insight(history_points)
-    portfolio = _calculate_portfolio_return(history_points, records)
+    portfolio = _calculate_portfolio_return(history_points, records, audit_events)
     start = portfolio["portfolio_start_date"]
     end = portfolio["portfolio_end_date"]
     portfolio_return = portfolio["portfolio_return_pct"]
@@ -2145,6 +2375,6 @@ def insights(period: str = "1M") -> dict:
             "组合区间收益率采用 Modified Dietz（修正迪茨法），已剔除申购、赎回现金流。",
             "指数按组合实际起止估值日对齐，两端分别取当日或此前最近的有效收盘价，最多回退 10 个自然日。",
             "历史趋势中的 day_change 表示相邻快照的资产变化，未扣除申购、赎回现金流。",
-            "区间收益以现存交易记录为准；删除或修改历史交易会使历史区间收益失真，成本对账只能拦截其中一部分。",
+            "区间收益以现存交易记录为准，并与交易变更审计日志核对：审计覆盖期内删除或修改历史交易会被检出并判区间收益不可用；审计上线前已发生的删改不在覆盖内，仍靠成本对账兜底。",
         ],
     }
