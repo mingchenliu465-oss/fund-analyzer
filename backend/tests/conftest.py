@@ -11,6 +11,9 @@ import requests.utils
 _test_db = tempfile.TemporaryDirectory(prefix="fund-analyzer-tests-")
 _previous_path = os.environ.get("FUND_ANALYZER_DB_PATH")
 os.environ["FUND_ANALYZER_DB_PATH"] = str(Path(_test_db.name) / "portfolio.db")
+# akshare 子进程隔离默认开启（生产）；测试里 mock 的调用记录发生在
+# 子进程副本中、父进程不可见，故测试默认关，专用测试单独开启验证。
+os.environ.setdefault("FUND_ANALYZER_AKSHARE_SUBPROCESS", "0")
 
 # main.py 在 import 时会改写进程级网络全局量（清空系统代理、强制 IPv4），
 # 这些补丁是给应用运行用的，测试不应继承：只要某个 import main 的测试模块

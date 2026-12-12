@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import bisect
+import builtins
 from collections import OrderedDict
 import json
 import logging
 import math
+import multiprocessing
+import os
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -437,8 +440,8 @@ _AKSHARE_SLOTS = BoundedSemaphore(8)
 _AkExecute = TypeVar("_AkExecute")
 
 
-def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _AKSHARE_TIMEOUT, **kwargs: Any) -> _AkExecute:
-    """在独立线程中调用 akshare 函数并设置超时。
+def _call_akshare_thread(func: Callable[..., _AkExecute], *args: Any, timeout: int = _AKSHARE_TIMEOUT, **kwargs: Any) -> _AkExecute:
+    """在独立线程中调用 akshare 函数并设置超时（子进程不可用时的回退）。
 
     超时时抛出**带明确文字**的 TimeoutError（调用名 + `timeout after Xs`），
     调用方应捕获并回退到缓存/默认数据。此前 `future.result(timeout)` 抛出的
@@ -502,6 +505,98 @@ def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _A
         if not future.done():
             future.cancel()
         raise
+
+
+def _akshare_child(func, args, kwargs, conn) -> None:
+    """子进程入口：只跑上游调用并回传结果，随后硬退出。
+
+    os._exit 避免 atexit/缓冲刷新与父进程重复执行；子进程不触碰
+    父进程的缓存与锁（fork 继承的锁状态因此无关紧要）。
+    """
+    try:
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - 回传给父进程重建
+            conn.send(("err", type(exc).__name__, str(exc)))
+        else:
+            conn.send(("ok", result))
+    except Exception:
+        pass  # 管道已断（父进程超时杀进程），无处可报
+    finally:
+        os._exit(0)
+
+
+def _call_akshare_subprocess(func, args, kwargs, timeout):
+    """fork 子进程隔离上游调用：超时直接杀进程，不留失控线程。
+
+    线程版超时后上游线程继续跑（占名额、耗连接、可能写坏共享
+    状态），租约强制归还只是止血。子进程版超时 SIGTERM/SIGKILL
+    后名额立即归还。结果经管道 pickle 回传（DataFrame 可 pickle）；
+    异常按类型名+消息在父进程重建（内置类型保真，其余降为
+    RuntimeError 并保留原类型名）。
+    """
+    name = getattr(func, "__name__", repr(func))
+    slots = _AKSHARE_SLOTS
+    if not slots.acquire(blocking=False):
+        raise TimeoutError(f"akshare call {name} rejected: too many in-flight calls")
+    try:
+        ctx = multiprocessing.get_context("fork")
+        parent_conn, child_conn = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_akshare_child, args=(func, args, kwargs, child_conn), daemon=True
+        )
+        try:
+            proc.start()
+        except BaseException:
+            parent_conn.close()
+            child_conn.close()
+            raise
+        child_conn.close()
+        try:
+            if not parent_conn.poll(timeout):
+                proc.terminate()
+                proc.join(2)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(2)
+                raise TimeoutError(f"akshare call {name} timeout after {timeout}s")
+            try:
+                payload = parent_conn.recv()
+            except EOFError:
+                proc.join(2)
+                raise RuntimeError(
+                    f"akshare call {name} worker exited without result "
+                    f"(exitcode={proc.exitcode})"
+                ) from None
+        finally:
+            parent_conn.close()
+            if proc.is_alive():
+                proc.join(2)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(2)
+        if payload[0] == "ok":
+            return payload[1]
+        _, type_name, message = payload
+        exc_type = getattr(builtins, type_name, None)
+        if isinstance(exc_type, type) and issubclass(exc_type, Exception):
+            raise exc_type(message)
+        raise RuntimeError(f"{type_name}: {message}")
+    finally:
+        slots.release()
+
+
+def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _AKSHARE_TIMEOUT, **kwargs: Any) -> _AkExecute:
+    """调用 akshare 函数并设置超时（子进程隔离优先）。
+
+    超时抛带明确文字的 TimeoutError（调用名 + `timeout after Xs`），
+    调用方应捕获并回退缓存/默认数据。上游异常透传（内置类型保真）。
+    环境变量 FUND_ANALYZER_AKSHARE_SUBPROCESS=0 或平台无 fork 时
+    回退线程版（超时线程无法终止，仅作兼容）。
+    """
+    if os.environ.get("FUND_ANALYZER_AKSHARE_SUBPROCESS", "1") != "0" and "fork" in multiprocessing.get_all_start_methods():
+        return _call_akshare_subprocess(func, args, kwargs, timeout)
+    return _call_akshare_thread(func, *args, timeout=timeout, **kwargs)
 
 
 # -----------------------------------------------------------------------------

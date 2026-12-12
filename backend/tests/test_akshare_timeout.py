@@ -7,6 +7,7 @@
 区分）；只有 `_fetch_nav_history` 的两路全量调用放宽到 15 秒。
 """
 
+import os
 import time
 from threading import BoundedSemaphore, Event
 from unittest.mock import patch
@@ -15,6 +16,12 @@ import pandas as pd
 import pytest
 
 from services import fund_service
+
+
+@pytest.fixture(autouse=True)
+def _enable_subprocess(monkeypatch):
+    """本文件验证子进程隔离本身，覆盖 conftest 的默认关闭。"""
+    monkeypatch.setenv("FUND_ANALYZER_AKSHARE_SUBPROCESS", "1")
 
 
 def _slow_callable():
@@ -43,46 +50,51 @@ def test_success_within_timeout_returns_value():
     assert fund_service._call_akshare(lambda: 42, timeout=5) == 42
 
 
-def test_timed_out_calls_hold_slots_until_workers_exit():
-    slots = BoundedSemaphore(2)
-    release = Event()
-    started = [Event(), Event()]
-
-    def _blocked(entered):
-        entered.set()
-        release.wait(10)
-
+def test_timed_out_worker_killed_and_slot_released():
+    """子进程隔离：超时杀掉 worker，名额立即归还，不留失控线程。"""
+    slots = BoundedSemaphore(1)
     with patch.object(fund_service, "_AKSHARE_SLOTS", slots):
-        try:
-            for entered in started:
-                with pytest.raises(TimeoutError, match="akshare call _blocked timeout after 0s"):
-                    fund_service._call_akshare(_blocked, entered, timeout=0)
-                assert entered.wait(2)
-
-            with patch.object(fund_service, "Thread") as thread:
-                start = time.monotonic()
-                with pytest.raises(TimeoutError, match="akshare call _blocked rejected: too many in-flight calls"):
-                    fund_service._call_akshare(_blocked, Event(), timeout=5)
-                assert time.monotonic() - start < 1
-                thread.assert_not_called()
-        finally:
-            release.set()
-
-        # 等待两个超时线程实际归还名额，避免依赖 sleep 猜测线程结束时间。
-        for _ in started:
-            assert slots.acquire(timeout=2)
-        for _ in started:
-            slots.release()
+        with pytest.raises(TimeoutError, match="timeout after 0s"):
+            fund_service._call_akshare(_slow_callable, timeout=0)
+        # 名额已归还：下一次调用可立即执行。
         assert fund_service._call_akshare(lambda: 42, timeout=5) == 42
 
 
-def test_thread_start_failure_releases_slot():
-    with patch.object(fund_service, "_AKSHARE_SLOTS", BoundedSemaphore(1)):
-        with patch.object(fund_service, "Thread") as thread:
-            thread.return_value.start.side_effect = RuntimeError("cannot start thread")
-            with pytest.raises(RuntimeError, match="cannot start thread"):
+def test_rejected_when_all_slots_in_flight():
+    slots = BoundedSemaphore(1)
+    assert slots.acquire(blocking=False)
+    try:
+        with patch.object(fund_service, "_AKSHARE_SLOTS", slots):
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match="rejected: too many in-flight calls"):
                 fund_service._call_akshare(lambda: 42, timeout=5)
-        assert fund_service._call_akshare(lambda: 42, timeout=5) == 42
+            assert time.monotonic() - start < 1
+    finally:
+        slots.release()
+
+
+def test_worker_start_failure_releases_slot(monkeypatch):
+    import multiprocessing
+
+    real_get_context = multiprocessing.get_context
+
+    class _BrokenProcess:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start worker")
+
+    class _Ctx:
+        Pipe = staticmethod(real_get_context("fork").Pipe)
+        Process = _BrokenProcess
+
+    monkeypatch.setattr(fund_service.multiprocessing, "get_context", lambda method: _Ctx())
+    with patch.object(fund_service, "_AKSHARE_SLOTS", BoundedSemaphore(1)):
+        with pytest.raises(RuntimeError, match="cannot start worker"):
+            fund_service._call_akshare(lambda: 42, timeout=5)
+    monkeypatch.undo()
+    assert fund_service._call_akshare(lambda: 42, timeout=5) == 42
 
 
 def test_nav_history_calls_use_widened_timeout_only_there():
