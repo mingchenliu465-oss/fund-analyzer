@@ -964,6 +964,28 @@ export async function getReturnRanking(code: string): Promise<ReturnRanking> {
 // Formatting helpers (presentational but commonly used alongside service data)
 // ---------------------------------------------------------------------------
 
+// 成本或卖出金额缺失时不能补零，否则会把卖出金额或全部成本误算为盈亏。
+export function realizedProfit(
+  cost: number | null | undefined,
+  sellAmount: number | null | undefined,
+): { profit: number; profitPct: number | null } | null {
+  if (cost == null || sellAmount == null || !Number.isFinite(cost) || !Number.isFinite(sellAmount)) {
+    return null;
+  }
+  const profit = sellAmount - cost;
+  return { profit, profitPct: cost > 0 ? (profit / cost) * 100 : null };
+}
+
+// 缺失金额不能补零，部分和不能当作完整总额。
+export function sumNullable(values: readonly (number | null | undefined)[]): number | null {
+  let sum = 0;
+  for (const value of values) {
+    if (value == null || !Number.isFinite(value)) return null;
+    sum += value;
+  }
+  return sum;
+}
+
 /**
  * 把"小数比率"格式化为百分比：0.9802 → "+98.02%"。
  * 只用于 ratio 语义字段（oneYearReturn / volatility / maxDrawdown / alpha / drawdown）。

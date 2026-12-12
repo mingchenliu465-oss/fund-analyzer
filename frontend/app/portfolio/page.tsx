@@ -44,6 +44,7 @@ import {
   sellHolding,
   deleteHolding,
   updateHolding,
+  realizedProfit,
 } from "@/services/fund";
 
 type Tab = "active" | "sold";
@@ -344,12 +345,12 @@ export default function PortfolioPage() {
 
   const activeHoldings = (portfolio?.holdings ?? []).filter((h) => !h.is_sold);
 
-  const totalValue = portfolio?.total_value ?? 0;
-  const totalCost = portfolio?.total_cost ?? 0;
-  const totalProfit = portfolio?.total_profit ?? 0;
-  const isUp = totalProfit >= 0;
-  // 浮动盈亏为 null 表示估值不完整：方向与百分比都不得用 ?? 0 伪装成"+0.00% 上涨"。
-  // 判断必须内联写在用到的地方，TS 无法通过中间布尔变量收窄 null 类型。
+  const totalValue = portfolio?.total_value ?? null;
+  const totalCost = portfolio?.total_cost ?? null;
+  const totalProfit = portfolio?.total_profit ?? null;
+  // 估值缺失不能补零，否则会把未知盈亏显示为持平或上涨。
+  const isUp = totalProfit != null && totalProfit >= 0;
+  const holdingsLoadFailed = portfolio == null && !!error;
 
   if (loading)
     return (
@@ -552,27 +553,32 @@ export default function PortfolioPage() {
       <div className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
           title="持仓市值"
-          value={`¥${totalValue.toLocaleString()}`}
+          value={totalValue != null ? `¥${totalValue.toLocaleString()}` : "不可用"}
+          subtitle={portfolio != null && totalValue == null ? "估值不完整，待净值更新" : undefined}
           icon={Briefcase}
           delay={0.1}
         />
         <MetricCard
           title="累计成本"
-          value={`¥${totalCost.toLocaleString()}`}
+          value={totalCost != null ? `¥${totalCost.toLocaleString()}` : "不可用"}
           icon={DollarSign}
           delay={0.15}
         />
         <MetricCard
           title="浮动盈亏"
-          value={portfolio?.total_profit != null ? `¥${totalProfit.toLocaleString()}` : "暂无"}
-          trend={portfolio?.total_profit != null ? (isUp ? "up" : "down") : "neutral"}
-          trendValue={portfolio?.total_profit_pct != null ? `${isUp ? "+" : ""}${portfolio.total_profit_pct.toFixed(2)}%` : undefined}
+          value={totalProfit != null ? `¥${totalProfit.toLocaleString()}` : "不可用"}
+          trend={totalProfit != null ? (isUp ? "up" : "down") : "neutral"}
+          trendValue={
+            totalProfit != null && portfolio?.total_profit_pct != null
+              ? `${portfolio.total_profit_pct > 0 ? "+" : ""}${portfolio.total_profit_pct.toFixed(2)}%`
+              : undefined
+          }
           icon={TrendingUp}
           delay={0.2}
         />
         <MetricCard
           title="持仓数量"
-          value={`${activeHoldings.length} 只`}
+          value={portfolio != null ? `${activeHoldings.length} 只` : "不可用"}
           icon={Layers}
           delay={0.25}
         />
@@ -1056,8 +1062,17 @@ export default function PortfolioPage() {
         </motion.div>
       )}
 
+      {holdingsLoadFailed && (
+        <div className="rounded-2xl border border-border bg-background py-16 text-center text-muted-foreground">
+          <p>持仓数据加载失败</p>
+          <Button variant="outline" size="sm" onClick={fetchPortfolio}>
+            重试
+          </Button>
+        </div>
+      )}
+
       {/* ── Active holdings table ── */}
-      {activeTab === "active" &&
+      {activeTab === "active" && !holdingsLoadFailed &&
         (activeHoldings.length === 0 ? (
           <div className="rounded-2xl border border-border bg-background py-16 text-center text-muted-foreground">
             <Briefcase className="mx-auto mb-3 h-8 w-8 opacity-40" />
@@ -1074,7 +1089,7 @@ export default function PortfolioPage() {
         ))}
 
       {/* ── Sold holdings table ── */}
-      {activeTab === "sold" &&
+      {activeTab === "sold" && !holdingsLoadFailed &&
         (soldHoldings.length === 0 ? (
           <div className="rounded-2xl border border-border bg-background py-16 text-center text-muted-foreground">
             <History className="mx-auto mb-3 h-8 w-8 opacity-40" />
@@ -1150,7 +1165,7 @@ function HoldingsTable({
               </td>
               <td className="px-4 py-3 text-muted-foreground">{h.buy_date}</td>
               <td className="px-4 py-3 text-right tabular-nums">
-                ¥{(h.cost ?? 0).toLocaleString()}
+                {h.cost != null ? `¥${h.cost.toLocaleString()}` : "不可用"}
               </td>
               <td className="px-4 py-3 text-right tabular-nums">
                 {h.shares.toLocaleString()}
@@ -1159,7 +1174,7 @@ function HoldingsTable({
                 {h.current_nav?.toFixed(4) ?? "—"}
               </td>
               <td className="px-4 py-3 text-right tabular-nums font-medium">
-                ¥{(h.current_value ?? 0).toLocaleString()}
+                {h.current_value != null ? `¥${h.current_value.toLocaleString()}` : "不可用"}
               </td>
               <td
                 className={`px-4 py-3 text-right tabular-nums font-medium ${
@@ -1169,14 +1184,17 @@ function HoldingsTable({
                 {h.profit != null ? (
                   <>
                     {h.profit >= 0 ? "+" : ""}¥{h.profit.toLocaleString()}
-                    <br />
-                    <span className="text-xs">
-                      ({h.profit >= 0 ? "+" : ""}
-                      {h.profit_pct?.toFixed(2)}%)
-                    </span>
+                    {h.profit_pct != null && (
+                      <>
+                        <br />
+                        <span className="text-xs">
+                          ({h.profit_pct > 0 ? "+" : ""}{h.profit_pct.toFixed(2)}%)
+                        </span>
+                      </>
+                    )}
                   </>
                 ) : (
-                  "—"
+                  "不可用"
                 )}
               </td>
               <td className="px-4 py-3">
@@ -1217,6 +1235,7 @@ function HoldingsTable({
 
 // ── Sold holdings table ──
 
+
 function SoldTable({ holdings }: { holdings: HoldingItem[] }) {
   return (
     <div className="overflow-x-auto rounded-2xl border border-border bg-background">
@@ -1233,11 +1252,7 @@ function SoldTable({ holdings }: { holdings: HoldingItem[] }) {
         </thead>
         <tbody>
           {holdings.map((h, i) => {
-            const cost = h.cost ?? 0;
-            const sellAmt = h.sell_amount ?? 0;
-            const realizedProfit = sellAmt - cost;
-            const realizedPct =
-              cost > 0 ? (realizedProfit / cost) * 100 : 0;
+            const realized = realizedProfit(h.cost, h.sell_amount);
             return (
               <motion.tr
                 key={h.id}
@@ -1264,23 +1279,32 @@ function SoldTable({ holdings }: { holdings: HoldingItem[] }) {
                   {h.sell_date ?? "—"}
                 </td>
                 <td className="px-4 py-3 text-right tabular-nums">
-                  ¥{cost.toLocaleString()}
+                  {h.cost != null ? `¥${h.cost.toLocaleString()}` : "不可用"}
                 </td>
                 <td className="px-4 py-3 text-right tabular-nums">
-                  ¥{sellAmt.toLocaleString()}
+                  {h.sell_amount != null ? `¥${h.sell_amount.toLocaleString()}` : "不可用"}
                 </td>
                 <td
                   className={`px-4 py-3 text-right tabular-nums font-medium ${
-                    realizedProfit >= 0 ? "text-positive" : "text-negative"
+                    realized == null ? "" : realized.profit >= 0 ? "text-positive" : "text-negative"
                   }`}
                 >
-                  {realizedProfit >= 0 ? "+" : ""}¥
-                  {realizedProfit.toLocaleString()}
-                  <br />
-                  <span className="text-xs">
-                    ({realizedProfit >= 0 ? "+" : ""}
-                    {realizedPct.toFixed(2)}%)
-                  </span>
+                  {realized != null ? (
+                    <>
+                      {realized.profit >= 0 ? "+" : ""}¥{realized.profit.toLocaleString()}
+                      {realized.profitPct != null && (
+                        <>
+                          <br />
+                          <span className="text-xs">
+                            ({realized.profitPct > 0 ? "+" : ""}
+                            {realized.profitPct.toFixed(2)}%)
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    "不可用"
+                  )}
                 </td>
               </motion.tr>
             );

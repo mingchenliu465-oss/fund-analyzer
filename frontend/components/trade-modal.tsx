@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { formatCurrency, formatPercentValue, realizedProfit } from "@/services/fund";
 import type { HoldingItem, HoldingCreate, SellFormData } from "@/services/fund";
 
 interface TradeModalProps {
@@ -38,20 +39,20 @@ export function TradeModal({
   const [buyAmount, setBuyAmount] = useState(String(holding.buy_amount));
   const [buyNav, setBuyNav] = useState(String(holding.buy_nav));
   const [shares, setShares] = useState(String(holding.shares));
-  const [fee, setFee] = useState(String(holding.fee ?? 0));
+  const [fee, setFee] = useState(String(holding.fee));
   const [notes, setNotes] = useState(holding.notes ?? "");
 
   // Auto-calc sell amount from shares × sell NAV (preview; backend is authoritative)
   const sellNavNum = parseFloat(sellNav);
   const sellNavValid = Number.isFinite(sellNavNum) && sellNavNum > 0;
-  const sharesNum = holding.shares ?? 0;
+  const sharesNum = holding.shares;
   const autoAmount =
     sellNavValid && sharesNum > 0
       ? Math.round(sharesNum * sellNavNum * 100) / 100
       : 0;
 
   // Preview P&L using effective amount
-  const cost = holding.cost ?? 0;
+  const cost = holding.cost;
   const manualAmountNum = parseFloat(sellAmount);
   const manualAmountValid = Number.isFinite(manualAmountNum) && manualAmountNum > 0;
   const effectiveAmount = useManualAmount
@@ -59,8 +60,8 @@ export function TradeModal({
       ? manualAmountNum
       : 0
     : autoAmount;
-  const realizedProfit = effectiveAmount - cost;
-  const realizedProfitPct = cost > 0 ? (realizedProfit / cost) * 100 : 0;
+  // 成本缺失不能补零，否则会把全部卖出金额误报为盈利。
+  const preview = effectiveAmount > 0 && cost != null ? realizedProfit(cost, effectiveAmount) : null;
   const canConfirmSell = Boolean(sellDate) && sellNavValid && effectiveAmount > 0;
 
   const handleToggleManualAmount = (checked: boolean) => {
@@ -104,7 +105,9 @@ export function TradeModal({
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">持仓成本</span>
-            <span className="font-medium">¥{cost.toLocaleString()}</span>
+            <span className="font-medium">
+              {cost != null ? `¥${cost.toLocaleString()}` : "不可用"}
+            </span>
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">当前净值</span>
@@ -113,7 +116,7 @@ export function TradeModal({
           <div className="flex justify-between">
             <span className="text-muted-foreground">持仓市值</span>
             <span className="font-medium">
-              ¥{(holding.current_value ?? 0).toLocaleString()}
+              {holding.current_value != null ? `¥${holding.current_value.toLocaleString()}` : "不可用"}
             </span>
           </div>
         </div>
@@ -169,22 +172,20 @@ export function TradeModal({
           </div>
 
           {/* P&L preview */}
-          {effectiveAmount > 0 && cost > 0 && (
+          {preview != null && (
             <div
               className={`rounded-xl p-3 text-center text-sm font-medium ${
-                realizedProfit >= 0
+                preview.profit >= 0
                   ? "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
                   : "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
               }`}
             >
-              预估实现盈亏：{realizedProfit >= 0 ? "+" : ""}¥
-              {realizedProfit.toLocaleString("zh-CN", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}{" "}
-              ({realizedProfit >= 0 ? "+" : ""}
-              {realizedProfitPct.toFixed(2)}%)
+              预估实现盈亏：{preview.profit >= 0 ? "+" : "-"}{formatCurrency(Math.abs(preview.profit))}
+              {preview.profitPct != null && ` (${formatPercentValue(preview.profitPct)})`}
             </div>
+          )}
+          {effectiveAmount > 0 && cost == null && (
+            <p className="text-sm text-muted-foreground">成本数据不可用，无法预估实现盈亏</p>
           )}
         </div>
 

@@ -11,8 +11,49 @@ import {
   isFundNotFoundError,
   plainBacktestSummary,
   plainHistoryFrequencySummary,
+  realizedProfit,
   shouldRetryFundDetail,
+  sumNullable,
 } from "./fund";
+
+describe("realizedProfit", () => {
+  it("按卖出金额与成本计算盈亏，收益率以百分数表示", () => {
+    expect(realizedProfit(100, 125)).toEqual({ profit: 25, profitPct: 25 });
+  });
+
+  it("成本或卖出金额缺失、非有限时不计算盈亏", () => {
+    for (const missing of [null, undefined, Number.NaN, Infinity, -Infinity]) {
+      expect(realizedProfit(missing, 100)).toBeNull();
+      expect(realizedProfit(100, missing)).toBeNull();
+    }
+  });
+
+  it("成本非正时只计算金额", () => {
+    expect(realizedProfit(0, 50)).toEqual({ profit: 50, profitPct: null });
+    expect(realizedProfit(-10, 50)).toEqual({ profit: 60, profitPct: null });
+  });
+
+  it("保留真实的零盈亏和零卖出金额", () => {
+    expect(realizedProfit(100, 100)).toEqual({ profit: 0, profitPct: 0 });
+    expect(realizedProfit(100, 0)).toEqual({ profit: -100, profitPct: -100 });
+  });
+});
+
+describe("sumNullable", () => {
+  it("所有金额可用时求和", () => {
+    expect(sumNullable([10, 0, -3])).toBe(7);
+  });
+
+  it("任一金额缺失或非有限时不返回部分和", () => {
+    for (const missing of [null, undefined, Number.NaN, Infinity, -Infinity]) {
+      expect(sumNullable([10, missing, 20])).toBeNull();
+    }
+  });
+
+  it("空数组的总和为零", () => {
+    expect(sumNullable([])).toBe(0);
+  });
+});
 
 // 两种百分比语义必须分清（这是"首页累计收益率被放大 100 倍"的根因）：
 // - formatPercent      接收小数比率：0.9802 -> +98.02%

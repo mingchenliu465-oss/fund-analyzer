@@ -35,7 +35,9 @@ import {
   getDailyReview,
   getRealPortfolio,
   formatCurrency,
-  formatPercent,
+  formatPercentValue,
+  realizedProfit,
+  sumNullable,
 } from "@/services/fund";
 
 export default function ReviewPage() {
@@ -65,38 +67,46 @@ export default function ReviewPage() {
 
   const activeHoldings = (portfolio?.holdings ?? []).filter((h) => !h.is_sold);
   const soldHoldings = allHoldings.filter((h) => h.is_sold);
-  const totalValue = portfolio?.total_value ?? 0;
-  const totalProfit = portfolio?.total_profit ?? 0;
-  const totalProfitPct = portfolio?.total_profit_pct ?? 0;
+  const totalValue = portfolio?.total_value ?? null;
+  const totalProfit = portfolio?.total_profit ?? null;
+  const totalProfitPct = portfolio?.total_profit_pct ?? null;
   const hasData = activeHoldings.length > 0 || soldHoldings.length > 0;
 
-  // Build cumulative return chart from holdings
+  // 市值缺失的持仓不能补零绘制，否则会在曲线上产生虚假的零值。
   const chartData = activeHoldings
-    .filter((h) => h.buy_date && h.current_value != null)
+    .filter(
+      (h): h is HoldingItem & { current_value: number } => !!h.buy_date && h.current_value != null
+    )
     .map((h) => ({
       name: h.fund_name.length > 8 ? h.fund_name.slice(0, 8) + "…" : h.fund_name,
-      cost: h.cost ?? 0,
-      value: h.current_value ?? 0,
-      profit: h.profit ?? 0,
+      value: h.current_value,
     }))
     .sort((a, b) => b.value - a.value);
 
   // Calculate type allocation for attribution
-  const typeMap: Record<string, { value: number; cost: number; profit: number; count: number }> = {};
+  const typeMap: Record<string, {
+    value: number | null;
+    cost: number | null;
+    profit: number | null;
+    count: number;
+  }> = Object.create(null);
   for (const h of activeHoldings) {
     const t = h.fund_type || "其他";
-    if (!typeMap[t]) typeMap[t] = { value: 0, cost: 0, profit: 0, count: 0 };
-    typeMap[t].value += h.current_value ?? 0;
-    typeMap[t].cost += h.cost ?? 0;
-    typeMap[t].profit += h.profit ?? 0;
-    typeMap[t].count += 1;
+    const group = (typeMap[t] ??= { value: 0, cost: 0, profit: 0, count: 0 });
+    // 各字段独立累计，任一持仓缺失该项时不能用部分和冒充该类总额。
+    group.value = sumNullable([group.value, h.current_value]);
+    group.cost = sumNullable([group.cost, h.cost]);
+    group.profit = sumNullable([group.profit, h.profit]);
+    group.count += 1;
   }
 
   const attributionData = Object.entries(typeMap).map(([name, d]) => ({
     name,
-    value: totalValue > 0 ? Math.round((d.value / totalValue) * 100) : 0,
+    value: totalValue != null && totalValue > 0 && d.value != null
+      ? Math.round((d.value / totalValue) * 100)
+      : null,
     profit: d.profit,
-    profitPct: d.cost > 0 ? (d.profit / d.cost) * 100 : 0,
+    profitPct: d.cost != null && d.cost > 0 && d.profit != null ? (d.profit / d.cost) * 100 : null,
     count: d.count,
   }));
 
@@ -110,8 +120,6 @@ export default function ReviewPage() {
     );
     const bestHolding = [...ratedHoldings].sort((a, b) => b.profit_pct - a.profit_pct)[0];
     const worstHolding = [...ratedHoldings].sort((a, b) => a.profit_pct - b.profit_pct)[0];
-    const stockRatio = (typeMap["股票型"]?.value ?? 0) + (typeMap["ETF"]?.value ?? 0) + (typeMap["ETF联接"]?.value ?? 0);
-    const bondRatio = (typeMap["债券型"]?.value ?? 0) + (typeMap["货币型"]?.value ?? 0);
 
     if (bestHolding && bestHolding.profit_pct > 0) {
       insights.push({
@@ -127,9 +135,23 @@ export default function ReviewPage() {
         content: `${worstHolding.fund_name} 亏损 ${Math.abs(worstHolding.profit_pct).toFixed(2)}%，建议评估是否继续持有或调整仓位。`,
       });
     }
-    if (totalValue > 0) {
-      const stockPct = (stockRatio / totalValue) * 100;
-      const bondPct = (bondRatio / totalValue) * 100;
+    // 估值缺失不能补零，否则部分市值会扭曲配置占比和投资建议。
+    const valuesComplete = activeHoldings.every(
+      (h) => h.current_value != null && Number.isFinite(h.current_value)
+    );
+    const valueForTypes = (types: string[]) =>
+      sumNullable(types.filter((t) => typeMap[t]).map((t) => typeMap[t].value));
+    const stockValue = valueForTypes(["股票型", "ETF", "ETF联接"]);
+    const bondValue = valueForTypes(["债券型", "货币型"]);
+    if (totalValue == null || !valuesComplete || stockValue == null || bondValue == null) {
+      insights.push({
+        icon: Lightbulb,
+        title: "配置建议",
+        content: "估值不完整，暂不给出配置占比建议。",
+      });
+    } else if (totalValue > 0) {
+      const stockPct = (stockValue / totalValue) * 100;
+      const bondPct = (bondValue / totalValue) * 100;
       if (stockPct > 80) {
         insights.push({
           icon: Lightbulb,
@@ -290,7 +312,7 @@ export default function ReviewPage() {
       <div className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
           title="持仓市值"
-          value={formatCurrency(totalValue, 0)}
+          value={totalValue != null ? formatCurrency(totalValue, 0) : "不可用"}
           trend="neutral"
           subtitle={`${activeHoldings.length} 只基金`}
           icon={Briefcase}
@@ -298,9 +320,13 @@ export default function ReviewPage() {
         />
         <MetricCard
           title="浮动盈亏"
-          value={formatCurrency(totalProfit, 0)}
-          trend={totalProfit >= 0 ? "up" : "down"}
-          trendValue={formatPercent(totalProfitPct * 0.01)}
+          value={totalProfit != null ? formatCurrency(totalProfit, 0) : "不可用"}
+          trend={totalProfit == null ? "neutral" : totalProfit >= 0 ? "up" : "down"}
+          trendValue={
+            totalProfit != null && totalProfitPct != null
+              ? formatPercentValue(totalProfitPct)
+              : undefined
+          }
           subtitle="累计未实现"
           icon={TrendingUp}
           delay={0.15}
@@ -334,7 +360,7 @@ export default function ReviewPage() {
         >
           <div className="mb-4">
             <h3 className="text-base font-semibold tracking-tight">持仓明细</h3>
-            <p className="text-xs text-muted-foreground">各基金市值、成本与盈亏</p>
+            <p className="text-xs text-muted-foreground">各基金当前市值</p>
           </div>
           <div className="h-[280px]">
             <ResponsiveContainer width="100%" height="100%">
@@ -404,14 +430,15 @@ export default function ReviewPage() {
                       </Badge>
                     </div>
                     <div className="mt-0.5 flex items-center gap-3 text-xs text-muted-foreground">
-                      <span>占比 {item.value}%</span>
+                      <span>{item.value != null ? `占比 ${item.value}%` : "占比不可用"}</span>
                       <span
                         className={`font-medium ${
-                          item.profit >= 0 ? "text-positive" : "text-negative"
+                          item.profit == null ? "" : item.profit >= 0 ? "text-positive" : "text-negative"
                         }`}
                       >
-                        {item.profit >= 0 ? "+" : ""}
-                        {formatCurrency(item.profit, 0)}
+                        {item.profit != null
+                          ? `${item.profit >= 0 ? "+" : ""}${formatCurrency(item.profit, 0)}`
+                          : "不可用"}
                       </span>
                     </div>
                   </div>
@@ -419,7 +446,7 @@ export default function ReviewPage() {
                   <div className="ml-3 h-1.5 w-16 overflow-hidden rounded-full bg-muted">
                     <div
                       className="h-full rounded-full bg-accent"
-                      style={{ width: `${Math.min(100, item.value)}%` }}
+                      style={{ width: `${item.value != null ? Math.min(100, item.value) : 0}%` }}
                     />
                   </div>
                 </div>
@@ -462,14 +489,9 @@ export default function ReviewPage() {
               </thead>
               <tbody>
                 {allHoldings.slice(0, 20).map((h) => {
-                  const profit = h.is_sold
-                    ? (h.sell_amount ?? 0) - (h.cost ?? 0)
-                    : h.profit ?? 0;
-                  const profitPct = h.is_sold
-                    ? (h.cost ?? 0) > 0
-                      ? ((h.sell_amount ?? 0) - (h.cost ?? 0)) / (h.cost ?? 1) * 100
-                      : 0
-                    : h.profit_pct ?? 0;
+                  const realized = h.is_sold ? realizedProfit(h.cost, h.sell_amount) : null;
+                  const profit = h.is_sold ? realized?.profit ?? null : h.profit;
+                  const profitPct = h.is_sold ? realized?.profitPct ?? null : h.profit_pct;
                   const displayValue = h.is_sold ? h.sell_amount : h.current_value;
                   return (
                     <tr
@@ -485,22 +507,26 @@ export default function ReviewPage() {
                         {h.is_sold ? h.sell_date : "—"}
                       </td>
                       <td className="px-4 py-3 text-right tabular-nums">
-                        {formatCurrency(h.cost ?? 0, 0)}
+                        {h.cost != null ? formatCurrency(h.cost, 0) : "不可用"}
                       </td>
                       <td className="px-4 py-3 text-right tabular-nums">
-                        {displayValue != null ? formatCurrency(displayValue, 0) : "—"}
+                        {displayValue != null ? formatCurrency(displayValue, 0) : "不可用"}
                       </td>
                       <td
                         className={`px-4 py-3 text-right tabular-nums font-medium ${
-                          profit >= 0 ? "text-positive" : "text-negative"
+                          profit == null ? "" : profit >= 0 ? "text-positive" : "text-negative"
                         }`}
                       >
-                        {profit >= 0 ? "+" : ""}
-                        {formatCurrency(profit, 0)}
-                        <div className="text-xs">
-                          ({profit >= 0 ? "+" : ""}
-                          {profitPct.toFixed(2)}%)
-                        </div>
+                        {profit != null ? (
+                          <>
+                            {profit >= 0 ? "+" : ""}{formatCurrency(profit, 0)}
+                            {profitPct != null && (
+                              <div className="text-xs">({formatPercentValue(profitPct)})</div>
+                            )}
+                          </>
+                        ) : (
+                          "不可用"
+                        )}
                       </td>
                       <td className="px-4 py-3 text-center">
                         {h.is_sold ? (
