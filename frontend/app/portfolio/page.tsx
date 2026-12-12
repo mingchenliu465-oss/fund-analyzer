@@ -115,6 +115,9 @@ export default function PortfolioPage() {
   const attributionRequests = useRef(createLatestRequestGuard());
   const portfolioRequests = useRef(createLatestRequestGuard());
   const historyRequestPeriod = useRef<PortfolioHistoryPeriod | null>(null);
+  // 失败标记用 ref 供 effect 读取，避免进依赖数组造成失败后自动重试循环。
+  const historyFailedRef = useRef(false);
+  const attributionFailedRef = useRef(false);
 
   const fetchPortfolio = useCallback(() => {
     const guard = portfolioRequests.current;
@@ -154,7 +157,7 @@ export default function PortfolioPage() {
     if (portfolio && !skippedInitialHistoryRefresh.current) {
       skippedInitialHistoryRefresh.current = true;
       // 首次请求已失败时不能跳过：重试持仓成功后历史也要重新拉取。
-      if (historyRequestPeriod.current === historyPeriod && !historyFailed) return;
+      if (historyRequestPeriod.current === historyPeriod && !historyFailedRef.current) return;
     }
     historyRequestPeriod.current = historyPeriod;
     const guard = historyRequests.current;
@@ -166,11 +169,13 @@ export default function PortfolioPage() {
         if (!isCurrent()) return;
         setHistoryData(points);
         setHistoryFailed(false);
+        historyFailedRef.current = false;
       })
       .catch(() => {
         if (!isCurrent()) return;
         setHistoryData([]);
         setHistoryFailed(true);
+        historyFailedRef.current = true;
       });
   }, [historyPeriod, portfolio]);
 
@@ -178,7 +183,7 @@ export default function PortfolioPage() {
   useEffect(() => {
     if (portfolio && !skippedInitialAttributionRefresh.current) {
       skippedInitialAttributionRefresh.current = true;
-      if (!attributionFailed) return;
+      if (!attributionFailedRef.current) return;
     }
     const guard = attributionRequests.current;
     const token = guard.next();
@@ -187,11 +192,13 @@ export default function PortfolioPage() {
         if (!guard.isLatest(token)) return;
         setAttribution(r);
         setAttributionFailed(false);
+        attributionFailedRef.current = false;
       })
       .catch(() => {
         if (!guard.isLatest(token)) return;
         setAttribution(null);
         setAttributionFailed(true);
+        attributionFailedRef.current = true;
       });
   }, [portfolio]);
 
@@ -469,7 +476,7 @@ export default function PortfolioPage() {
                 ).map(([key, label]) => (
                   <button
                     key={key}
-                    onClick={() => { setHistoryPeriod(key); setHistoryData([]); setHistoryFailed(false); }}
+                    onClick={() => { setHistoryPeriod(key); setHistoryData([]); setHistoryFailed(false); historyFailedRef.current = false; }}
                     className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
                       historyPeriod === key
                         ? "bg-background shadow-sm text-foreground"
