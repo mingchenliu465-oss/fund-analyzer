@@ -3,13 +3,13 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Download, Trash2, Upload } from "lucide-react";
 import type { ComparisonRange } from "@/services/fund";
-import { rangeLabel } from "./workbench-logic";
+import { formatGeneratedAt, rangeLabel } from "./workbench-logic";
 import {
   MAX_NOTE_CHARS,
   buildExport,
   noteStorageKey,
   parseImportedNote,
-  parseStoredNote,
+  parseStoredNoteResult,
   serializeNote,
   type ResearchNote,
 } from "./notes-logic";
@@ -51,7 +51,7 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
     },
     () => null
   );
-  const stored = parseStoredNote(storedRaw);
+  const { note: stored, corrupt: storedCorrupt } = parseStoredNoteResult(storedRaw);
   const [draft, setDraft] = useState<ResearchNote | null>(null);
   const [saveState, setSaveState] = useState<
     | { kind: "idle" }
@@ -70,6 +70,16 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
 
   const note = draft ?? stored;
 
+  // 其他标签页删除/改动同一笔记时，保存状态不能继续声称已保存：
+  // 记录本页最后一次自己写入的原始值，与存储不一致即外部改动。
+  const [ownRaw, setOwnRaw] = useState<string | null>(null);
+  const externalChange =
+    !draft && ownRaw !== null && storedRaw !== ownRaw
+      ? storedRaw
+        ? "笔记已在其他标签页更新。"
+        : "笔记已在其他标签页删除。"
+      : null;
+
   // 编辑即时落盘（localStorage 同步写很便宜），不留防抖丢失窗口；
   // 保存后清空 draft，显示回到存储值，其他标签页的修改能跟随进来。
   const edit = (patch: Partial<ResearchNote>) => {
@@ -80,7 +90,9 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
     };
     setDraft(next);
     try {
-      window.localStorage.setItem(storageKey, serializeNote(next));
+      const raw = serializeNote(next);
+      window.localStorage.setItem(storageKey, raw);
+      setOwnRaw(raw);
       setDraft(null);
       setSaveState({ kind: "saved", at: next.updatedAt ?? "" });
     } catch {
@@ -91,6 +103,7 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
   const remove = () => {
     try {
       window.localStorage.removeItem(storageKey);
+      setOwnRaw(null);
     } catch {
       setSaveState({
         kind: "message",
@@ -137,18 +150,28 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
       return;
     }
     const targetKey = noteStorageKey(parsed.codes, parsed.range);
-    // 目标组合已有非空笔记且与导入内容不同时，先确认再覆盖。
+    // 目标组合已有非空笔记（包括保存失败留在内存的草稿、损坏
+    // 记录）且与导入内容不同时，先确认再覆盖，不能静默丢失。
     let existing: ResearchNote | null = null;
+    let existingCorrupt = false;
     try {
-      existing = parseStoredNote(window.localStorage.getItem(targetKey));
+      const parsedExisting = parseStoredNoteResult(
+        window.localStorage.getItem(targetKey)
+      );
+      existing = parsedExisting.note;
+      existingCorrupt = parsedExisting.corrupt;
     } catch {
       existing = null;
     }
+    if (targetKey === storageKey && draft && (draft.conclusion || draft.limitations)) {
+      existing = draft;
+    }
     if (
-      existing &&
-      (existing.conclusion || existing.limitations) &&
-      (existing.conclusion !== parsed.note.conclusion ||
-        existing.limitations !== parsed.note.limitations) &&
+      (existingCorrupt ||
+        (existing && (existing.conclusion || existing.limitations))) &&
+      (existingCorrupt ||
+        existing!.conclusion !== parsed.note.conclusion ||
+        existing!.limitations !== parsed.note.limitations) &&
       !window.confirm(
         "目标基金组合已有笔记，导入会覆盖它。确定继续吗？"
       )
@@ -168,6 +191,7 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
     const sameSelection =
       noteStorageKey(parsed.codes, parsed.range) === storageKey;
     if (sameSelection) {
+      setOwnRaw(serializeNote(parsed.note));
       setDraft(null);
       setSaveState({ kind: "message", text: "笔记已导入到当前组合。" });
     } else {
@@ -252,15 +276,22 @@ export function WorkbenchNotes({ codes, range, onApplySelection }: Props) {
         </label>
       </div>
 
+      {storedCorrupt && !draft ? (
+        <p role="alert" className="mt-3 text-xs text-negative">
+          本机保存的笔记已损坏，无法读取；编辑会覆盖损坏记录，导入前也会先确认。
+        </p>
+      ) : null}
       <p role="status" className="mt-3 text-xs text-muted-foreground">
-        {saveState.kind === "saved"
-          ? `已保存到本机${saveState.at ? `（${saveState.at.replace("T", " ").slice(0, 19)}）` : ""}。`
+        {externalChange
+          ? externalChange
+          : saveState.kind === "saved"
+          ? `已保存到本机${saveState.at ? `（北京时间 ${formatGeneratedAt(saveState.at)}）` : ""}。`
           : saveState.kind === "failed"
             ? "保存失败：浏览器存储不可用（可能是隐私模式或空间已满），请导出 JSON 备份。"
             : saveState.kind === "message"
               ? saveState.text
               : note.updatedAt
-                ? `上次保存：${note.updatedAt.replace("T", " ").slice(0, 19)}。编辑后自动保存。`
+                ? `上次保存：北京时间 ${formatGeneratedAt(note.updatedAt)}。编辑后自动保存。`
                 : "编辑后自动保存到本机。"}
       </p>
     </section>

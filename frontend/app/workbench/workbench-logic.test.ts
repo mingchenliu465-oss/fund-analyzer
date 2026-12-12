@@ -24,6 +24,8 @@ function fund(partial: Partial<ComparisonFund>): ComparisonFund {
     data_end: "2026-12-11",
     observations_total: 100,
     observations_in_range: 90,
+        in_range_start: null,
+        in_range_end: null,
     observations_common: 80,
     dropped_by_intersection: 10,
     duplicates_removed: 0,

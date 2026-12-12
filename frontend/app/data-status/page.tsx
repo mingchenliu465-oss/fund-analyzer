@@ -39,7 +39,9 @@ export default function DataStatusPage() {
 
       {status.isPending && (
         <p role="status" className="py-10 text-center text-sm text-muted-foreground">
-          正在读取数据状态…
+          {status.isPaused
+            ? "当前离线，请求已暂停；恢复网络后会自动重试。"
+            : "正在读取数据状态…"}
         </p>
       )}
 
@@ -106,7 +108,7 @@ export default function DataStatusPage() {
                         </span>
                       </td>
                       <td className={`py-3 pr-3 font-medium ${toneClass(mod.status)}`}>
-                        {moduleStatusLabel(mod.status)}
+                        {moduleStatusLabel(mod.status, mod.note)}
                       </td>
                       <td className="py-3 pr-3 tabular-nums">
                         {formatStatusTime(mod.last_success_at)}

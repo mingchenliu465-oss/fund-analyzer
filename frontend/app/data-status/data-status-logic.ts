@@ -3,8 +3,11 @@ import type { DataStatusModule } from "@/services/fund";
 /** 数据状态页纯逻辑：状态文案与 null 的如实展示。 */
 
 export function moduleStatusLabel(
-  status: DataStatusModule["status"] | string
+  status: DataStatusModule["status"] | string,
+  note?: string | null
 ): string {
+  // 读取失败是状态未知，不能归类成暂无可用数据。
+  if (note?.startsWith("状态读取失败")) return "读取失败（状态未知）";
   switch (status) {
     case "available":
       return "可用";

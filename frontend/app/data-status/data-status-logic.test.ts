@@ -45,3 +45,10 @@ describe("null 如实展示", () => {
     expect(snapshotLabel(false)).toBe("未标为快照");
   });
 });
+
+describe("moduleStatusLabel 读取失败", () => {
+  it("状态读取失败标未知，不归类暂无数据", () => {
+    expect(moduleStatusLabel("unavailable", "状态读取失败：ValueError")).toContain("读取失败");
+    expect(moduleStatusLabel("unavailable", null)).toBe("暂无可用数据");
+  });
+});

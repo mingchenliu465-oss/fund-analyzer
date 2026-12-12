@@ -1075,6 +1075,8 @@ export interface ComparisonFund {
   data_end: string | null;
   observations_total: number | null;
   observations_in_range: number;
+  in_range_start: string | null;
+  in_range_end: string | null;
   observations_common: number;
   dropped_by_intersection: number;
   duplicates_removed: number;
@@ -1105,11 +1107,17 @@ export async function getComparison(
   range: ComparisonRange
 ): Promise<ComparisonResult> {
   const params = new URLSearchParams({ codes: codes.join(","), range });
-  return fetchJson<ComparisonResult>(
+  const result = await fetchJson<ComparisonResult>(
     `/api/comparison?${params.toString()}`,
     undefined,
     DETAIL_TIMEOUT_MS
   );
+  // 异常成功响应（结构不对）按接口不可用处理，不让页面渲染崩溃
+  // 或静默空白。
+  if (!result || !Array.isArray(result.funds) || !Array.isArray(result.definitions)) {
+    throw new Error("比较接口返回结构异常");
+  }
+  return result;
 }
 
 // ── 数据源状态总览（GET /api/data-status）──
@@ -1136,7 +1144,15 @@ export interface DataStatusResult {
 }
 
 export async function getDataStatus(): Promise<DataStatusResult> {
-  return fetchJson<DataStatusResult>("/api/data-status", undefined, DETAIL_TIMEOUT_MS);
+  const result = await fetchJson<DataStatusResult>(
+    "/api/data-status",
+    undefined,
+    DETAIL_TIMEOUT_MS
+  );
+  if (!result || !Array.isArray(result.modules)) {
+    throw new Error("数据状态接口返回结构异常");
+  }
+  return result;
 }
 
 // ── 真实持仓 API ──

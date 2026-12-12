@@ -105,30 +105,33 @@ export function fundStatusLabel(fund: Pick<ComparisonFund, "status">): string {
 }
 
 /**
- * 哪只基金限制了共同区间：可用基金中 data_start 最晚且晚于请求起点者
- * 限制起点、data_end 最早且早于请求终点者限制终点。历史虽短但仍覆盖
- * 整个请求区间的基金不标注（它没有截短共同区间）。并列全部标出；
- * 只有一只可用时不标注。返回 code → 标注文案数组。
+ * 哪只基金限制了共同区间：按各基金在请求区间内的实际首末观测
+ * （in_range_start/end）归因，不能用完整历史起止——历史长但区间
+ * 内首条观测晚的基金才是真正截短者。旧接口无该字段时退回
+ * data_start/data_end。并列全部标出；只有一只可用时不标注。
  */
 export function limitingFundNotes(
   result: ComparisonResult
 ): Map<string, string[]> {
   const notes = new Map<string, string[]>();
+  const startOf = (f: (typeof result.funds)[number]) =>
+    f.in_range_start ?? f.data_start;
+  const endOf = (f: (typeof result.funds)[number]) =>
+    f.in_range_end ?? f.data_end;
   const available = result.funds.filter(
-    (f) => f.status === "available" && f.data_start && f.data_end
+    (f) => f.status === "available" && startOf(f) && endOf(f)
   );
   if (available.length < 2) return notes;
   const latestStart = available.reduce(
-    (max, f) => (f.data_start! > max ? f.data_start! : max),
-    available[0].data_start!
+    (max, f) => (startOf(f)! > max ? startOf(f)! : max),
+    startOf(available[0])!
   );
   const earliestEnd = available.reduce(
-    (min, f) => (f.data_end! < min ? f.data_end! : min),
-    available[0].data_end!
+    (min, f) => (endOf(f)! < min ? endOf(f)! : min),
+    endOf(available[0])!
   );
-  // 全部基金同一起止时无人单独截短，不标注。
-  const allSameStart = available.every((f) => f.data_start === latestStart);
-  const allSameEnd = available.every((f) => f.data_end === earliestEnd);
+  const allSameStart = available.every((f) => startOf(f) === latestStart);
+  const allSameEnd = available.every((f) => endOf(f) === earliestEnd);
   const startBinds =
     !allSameStart &&
     (result.requested_start_date == null ||
@@ -136,11 +139,11 @@ export function limitingFundNotes(
   const endBinds = !allSameEnd && earliestEnd < result.requested_end_date;
   for (const fund of available) {
     const list: string[] = [];
-    if (startBinds && fund.data_start === latestStart) {
-      list.push("历史起点最晚，共同区间起点受它限制");
+    if (startBinds && startOf(fund) === latestStart) {
+      list.push("区间内首条观测最晚，共同区间起点受它限制");
     }
-    if (endBinds && fund.data_end === earliestEnd) {
-      list.push("数据终点最早，共同区间终点受它限制");
+    if (endBinds && endOf(fund) === earliestEnd) {
+      list.push("区间内末条观测最早，共同区间终点受它限制");
     }
     if (list.length) notes.set(fund.code, list);
   }

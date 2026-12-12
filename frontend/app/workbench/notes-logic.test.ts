@@ -84,3 +84,21 @@ describe("导出/导入", () => {
     expect(bad({ conclusion: 42 })).toBe(false);
   });
 });
+
+describe("parseStoredNoteResult 损坏区分", () => {
+  it("截断 JSON 标 corrupt，不吞成无笔记", async () => {
+    const { parseStoredNoteResult } = await import("./notes-logic");
+    expect(parseStoredNoteResult('{"conclusion":"原结论"').corrupt).toBe(true);
+    expect(parseStoredNoteResult(null).corrupt).toBe(false);
+  });
+  it("导入上万代码先限长拒绝", async () => {
+    const { parseImportedNote } = await import("./notes-logic");
+    const funds = Array.from({ length: 20000 }, (_, i) =>
+      String(100000 + i)
+    );
+    const result = parseImportedNote(
+      JSON.stringify({ version: 1, funds, range: "3Y", conclusion: "", limitations: "" })
+    );
+    expect(result.ok).toBe(false);
+  });
+});

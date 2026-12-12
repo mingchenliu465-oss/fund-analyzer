@@ -143,6 +143,8 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
             "data_end": frame["净值日期"].iloc[-1].date().isoformat() if frame is not None and len(frame) else None,
             "observations_total": len(frame) if frame is not None else None,
             "observations_in_range": 0,
+            "in_range_start": None,
+            "in_range_end": None,
             "observations_common": 0,
             "dropped_by_intersection": 0,
             "duplicates_removed": entry["duplicates_removed"],
@@ -166,6 +168,9 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
             mask &= frame["净值日期"] >= pd.Timestamp(start)
         selected = frame.loc[mask]
         row["observations_in_range"] = len(selected)
+        if len(selected):
+            row["in_range_start"] = selected["净值日期"].iloc[0].date().isoformat()
+            row["in_range_end"] = selected["净值日期"].iloc[-1].date().isoformat()
         available.append((row, selected, entry.get("is_etf")))
 
     # 只对齐首尾日期会遗漏区间内部的缺口。单只基金也不能把自身历史当成交集。

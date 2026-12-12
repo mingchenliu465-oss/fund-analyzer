@@ -46,7 +46,7 @@ import {
   comparisonEvidence,
   type ComparisonMetricKind,
 } from "@/components/metric-evidence-logic";
-import { noteStorageKey, parseStoredNote } from "./notes-logic";
+import { noteStorageKey, parseStoredNoteResult } from "./notes-logic";
 import { buildWorkbenchReport, reportFilename } from "./report-logic";
 
 /** 线条配色沿用全局变量语义（前景/红/警告/绿），图例标明每条线是哪只基金。 */
@@ -118,7 +118,9 @@ function WorkbenchInner() {
   const suggestions = searchActive ? (searchQuery.data ?? []).slice(0, 8) : [];
   const searching = searchActive && searchQuery.isFetching;
   const searchError =
-    searchActive && searchQuery.isError
+    searchActive && searchQuery.isPaused
+      ? "当前离线，搜索已暂停；恢复网络后重试。"
+      : searchActive && searchQuery.isError
       ? apiErrorMessage(searchQuery.error, "基金搜索暂时不可用，请稍后重试")
       : null;
 
@@ -167,7 +169,7 @@ function WorkbenchInner() {
     let note = null;
     let noteReadFailed = false;
     try {
-      note = parseStoredNote(
+      const parsedNote = parseStoredNoteResult(
         window.localStorage.getItem(
           noteStorageKey(
             result.funds.map((fund) => fund.code),
@@ -175,6 +177,9 @@ function WorkbenchInner() {
           )
         )
       );
+      note = parsedNote.note;
+      // 笔记损坏不能误报为无笔记。
+      noteReadFailed = parsedNote.corrupt;
     } catch {
       // 读取失败不能静默当作没有笔记：导出后明说报告未含笔记。
       note = null;
@@ -405,7 +410,9 @@ function WorkbenchInner() {
 
       {codes.length >= MIN_FUNDS && comparison.isPending && (
         <p role="status" className="py-10 text-center text-sm text-muted-foreground">
-          正在读取共同区间数据…
+          {comparison.isPaused
+            ? "当前离线，请求已暂停；恢复网络后会自动重试。"
+            : "正在读取共同区间数据…"}
         </p>
       )}
 
@@ -541,8 +548,8 @@ function WorkbenchInner() {
                           : "未登记"}
                       </td>
                       <td className="py-2.5 pr-3">{navStatusLabel(fund.nav_status)}</td>
-                      <td className="py-2.5 pr-3 tabular-nums">{fund.observations_in_range}</td>
-                      <td className="py-2.5 pr-3 tabular-nums">{fund.dropped_by_intersection}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{fund.status === "unavailable" ? "未知" : fund.observations_in_range}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{fund.status === "unavailable" ? "未知" : fund.dropped_by_intersection}</td>
                       <td className="py-2.5 text-muted-foreground">
                         {fund.status === "unavailable"
                           ? fund.unavailable_reason ?? "原因未登记"

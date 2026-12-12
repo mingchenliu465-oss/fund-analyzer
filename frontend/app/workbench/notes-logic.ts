@@ -26,25 +26,41 @@ export function serializeNote(note: ResearchNote): string {
   return JSON.stringify(note);
 }
 
-/** 解析 localStorage 里的笔记；损坏数据回退空笔记，不抛错拖垮页面。 */
-export function parseStoredNote(raw: string | null): ResearchNote {
-  if (!raw) return EMPTY_NOTE;
+/**
+ * 解析 localStorage 里的笔记。损坏数据不能吞成空笔记：调用方
+ * 必须能区分「没有笔记」与「笔记损坏」，否则导入会跳过覆盖
+ * 确认、导出会误报无笔记。
+ */
+export function parseStoredNoteResult(
+  raw: string | null
+): { note: ResearchNote; corrupt: boolean } {
+  if (!raw) return { note: EMPTY_NOTE, corrupt: false };
   try {
     const value = JSON.parse(raw) as Partial<ResearchNote>;
+    if (!value || typeof value !== "object") {
+      return { note: EMPTY_NOTE, corrupt: true };
+    }
     return {
-      conclusion:
-        typeof value.conclusion === "string"
-          ? value.conclusion.slice(0, MAX_NOTE_CHARS)
-          : "",
-      limitations:
-        typeof value.limitations === "string"
-          ? value.limitations.slice(0, MAX_NOTE_CHARS)
-          : "",
-      updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : null,
+      note: {
+        conclusion:
+          typeof value.conclusion === "string"
+            ? value.conclusion.slice(0, MAX_NOTE_CHARS)
+            : "",
+        limitations:
+          typeof value.limitations === "string"
+            ? value.limitations.slice(0, MAX_NOTE_CHARS)
+            : "",
+        updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : null,
+      },
+      corrupt: false,
     };
   } catch {
-    return EMPTY_NOTE;
+    return { note: EMPTY_NOTE, corrupt: true };
   }
+}
+
+export function parseStoredNote(raw: string | null): ResearchNote {
+  return parseStoredNoteResult(raw).note;
 }
 
 export interface ExportedNote {
@@ -92,6 +108,13 @@ export function parseImportedNote(text: string): ImportResult {
   }
   if (!Array.isArray(record.funds)) {
     return { ok: false, error: "笔记文件缺少基金列表。" };
+  }
+  // 先限长再逐项校验，避免异常文件用上万代码阻塞主线程。
+  if (record.funds.length > MAX_FUNDS) {
+    return {
+      ok: false,
+      error: `基金只数需为 ${MIN_FUNDS}–${MAX_FUNDS} 只，文件中有 ${record.funds.length} 只。`,
+    };
   }
   const codes: string[] = [];
   for (const item of record.funds) {

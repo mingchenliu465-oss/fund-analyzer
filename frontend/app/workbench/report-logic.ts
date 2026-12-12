@@ -16,9 +16,20 @@ import {
  * 不补零、不虚构来源/抓取时间/计算规则版本。
  */
 
-/** Markdown 表格单元格转义：竖线与换行不能破坏表格结构。 */
+/** Markdown 表格单元格转义：反斜杠先转义，竖线与换行不能破坏表格结构。 */
 export function escapeMarkdownCell(text: string): string {
-  return text.replace(/\|/g, "\\|").replace(/\r\n|\r|\n/g, " ");
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r\n|\r|\n/g, " ");
+}
+
+/**
+ * 正文内联文本转义：基金名、异常原因、接口口径、用户笔记都是
+ * 不可信文本，不能让其中的 Markdown 语法生成图片/链接/标题。
+ */
+export function escapeMarkdownText(text: string): string {
+  return text.replace(/([\\`*_\[\]!<>#|])/g, "\\$1");
 }
 
 function cell(text: string): string {
@@ -45,7 +56,11 @@ function peakTroughText(fund: ComparisonFund): string {
     !fund.metrics.max_drawdown_peak_date &&
     !fund.metrics.max_drawdown_trough_date
   ) {
-    return "样本期内未出现回撤，无峰谷日期";
+    // 旧接口可能把微小回撤舍入为零且省略峰谷字段；事件表有
+    // 记录时不能反过来说未出现回撤。
+    return fund.drawdown_episodes.length > 0
+      ? "峰谷日期未知（后端未提供）"
+      : "样本期内未出现回撤，无峰谷日期";
   }
   const peak = fund.metrics.max_drawdown_peak_date ?? "未知（后端未提供）";
   const trough = fund.metrics.max_drawdown_trough_date ?? "未知（后端未提供）";
@@ -198,7 +213,7 @@ export function buildWorkbenchReport({
   lines.push("口径说明（接口原文）：");
   lines.push("");
   for (const definition of result.definitions) {
-    lines.push(`- ${definition}`);
+    lines.push(`- ${escapeMarkdownText(definition)}`);
   }
   lines.push("");
   lines.push(
@@ -209,10 +224,10 @@ export function buildWorkbenchReport({
   lines.push("## 回撤事件（共同区间内最深至多 3 次）");
   lines.push("");
   for (const fund of result.funds) {
-    lines.push(`### ${fundLabel(fund)}`);
+    lines.push(`### ${escapeMarkdownText(fundLabel(fund))}`);
     lines.push("");
     if (fund.status === "unavailable") {
-      lines.push(`不可用，未计算回撤事件。${fund.unavailable_reason ?? ""}`);
+      lines.push(`不可用，未计算回撤事件。${escapeMarkdownText(fund.unavailable_reason ?? "")}`);
     } else if (result.status === "not_comparable") {
       lines.push("不可比，未计算回撤事件。");
     } else if (fund.drawdown_episodes.length === 0) {
@@ -243,7 +258,7 @@ export function buildWorkbenchReport({
   if (anomalies.length === 0) {
     lines.push("- 接口未报告数据异常或不可用项。");
   } else {
-    for (const item of anomalies) lines.push(`- ${item}`);
+    for (const item of anomalies) lines.push(`- ${escapeMarkdownText(item)}`);
   }
   lines.push("");
 
@@ -269,7 +284,7 @@ export function buildWorkbenchReport({
       lines.push("结论：");
       lines.push("");
       for (const line of note.conclusion.trim().split(/\r\n|\r|\n/)) {
-        lines.push(`> ${line}`);
+        lines.push(`> ${escapeMarkdownText(line)}`);
       }
       lines.push("");
     }
@@ -277,7 +292,7 @@ export function buildWorkbenchReport({
       lines.push("限制：");
       lines.push("");
       for (const line of note.limitations.trim().split(/\r\n|\r|\n/)) {
-        lines.push(`> ${line}`);
+        lines.push(`> ${escapeMarkdownText(line)}`);
       }
       lines.push("");
     }

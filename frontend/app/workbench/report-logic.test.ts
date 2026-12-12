@@ -30,6 +30,8 @@ function makeResult(): ComparisonResult {
         data_end: "2026-12-08",
         observations_total: 3000,
         observations_in_range: 730,
+        in_range_start: null,
+        in_range_end: null,
         observations_common: 720,
         dropped_by_intersection: 10,
         duplicates_removed: 2,
@@ -68,6 +70,8 @@ function makeResult(): ComparisonResult {
         data_end: null,
         observations_total: null,
         observations_in_range: 0,
+        in_range_start: null,
+        in_range_end: null,
         observations_common: 0,
         dropped_by_intersection: 0,
         duplicates_removed: 0,
@@ -86,6 +90,8 @@ function makeResult(): ComparisonResult {
         data_end: "2026-12-11",
         observations_total: 5000,
         observations_in_range: 725,
+        in_range_start: null,
+        in_range_end: null,
         observations_common: 720,
         dropped_by_intersection: 5,
         duplicates_removed: 0,
@@ -197,7 +203,7 @@ describe("buildWorkbenchReport", () => {
       note: { conclusion: "结论\r## 额外章节", limitations: "", updatedAt: null },
     });
     expect(report).toContain("> 结论");
-    expect(report).toContain("> ## 额外章节");
+    expect(report).toContain("> \\#\\# 额外章节");
     expect(report.split("\n")).not.toContain("## 额外章节");
   });
 
@@ -215,7 +221,7 @@ describe("buildWorkbenchReport", () => {
     });
     expect(withNote).toContain("## 研究笔记（本地填写）");
     expect(withNote).toContain("> 结论一行");
-    expect(withNote).toContain("> # 不是标题");
+    expect(withNote).toContain("> \\# 不是标题");
     const without = buildWorkbenchReport({
       result: makeResult(),
       exportedAt: EXPORTED_AT,
@@ -264,5 +270,14 @@ describe("reportFilename", () => {
     expect(reportFilename(makeResult(), EXPORTED_AT)).toBe(
       "fund-research-report-110022-161725-000001-3Y-20261212-2030.md"
     );
+  });
+});
+
+describe("Markdown 注入防护", () => {
+  it("笔记与基金名中的 Markdown 语法被转义", async () => {
+    const { escapeMarkdownText, escapeMarkdownCell } = await import("./report-logic");
+    expect(escapeMarkdownText("![示例](sample.png)")).toContain("\\!\\[");
+    expect(escapeMarkdownText("## 插入标题")).toContain("\\#\\#");
+    expect(escapeMarkdownCell("甲\\|乙")).toBe("甲\\\\\\|乙");
   });
 });
