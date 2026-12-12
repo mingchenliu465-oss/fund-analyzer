@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 import json
 import logging
 import math
@@ -1005,21 +1006,39 @@ _NAV_COLUMNS = ["净值日期", "单位净值", "累计净值", "日增长率"]
 #   empty  —— 上游正常返回，但无可用行（无数据/全为脏行被丢弃）；
 #   failed —— 异常（超时/网络/列名变化），reason 带异常类型与消息。
 _last_nav_fetch: dict[str, Any] = {"code": None, "status": "unknown", "reason": None}
+# 按代码分别记账：并发取多只基金时，单值记录会被后完成者覆盖，
+# 先完成者的调用方再查状态只能得到 unknown（或误读他人的结局）。
+# 有界保留最近 512 只，防无界增长；_last_nav_fetch 保留为
+# "最近一次"兼容视图，与按代码记录同锁更新。
+_nav_fetch_by_code: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_NAV_FETCH_LOCK = Lock()
+_NAV_FETCH_MAX_CODES = 512
 
 
 def last_nav_fetch_status(code: str | None = None) -> dict[str, Any]:
-    """最近一次 `_fetch_nav_history` 的结局（ok/empty/failed/unknown）。
+    """`_fetch_nav_history` 的结局（ok/empty/failed/unknown）。
 
-    传入 code 时，仅当记录的正是该基金才返回其状态，否则返回 unknown——
-    不把别的基金的失败安到这只头上。
+    传入 code 时返回该基金最近一次取数的状态（并发取其他基金
+    不会串扰）；从未取过返回 unknown，不把别的基金的失败安到
+    这只头上。不传 code 时返回全局最近一次。
     """
-    if code is not None and _last_nav_fetch.get("code") != code:
-        return {"code": code, "status": "unknown", "reason": None}
-    return dict(_last_nav_fetch)
+    with _NAV_FETCH_LOCK:
+        if code is None:
+            return dict(_last_nav_fetch)
+        entry = _nav_fetch_by_code.get(code)
+        if entry is None:
+            return {"code": code, "status": "unknown", "reason": None}
+        return dict(entry)
 
 
 def _record_nav_fetch(code: str, status: str, reason: str | None = None) -> None:
-    _last_nav_fetch.update({"code": code, "status": status, "reason": reason})
+    entry = {"code": code, "status": status, "reason": reason}
+    with _NAV_FETCH_LOCK:
+        _last_nav_fetch.update(entry)
+        _nav_fetch_by_code[code] = entry
+        _nav_fetch_by_code.move_to_end(code)
+        while len(_nav_fetch_by_code) > _NAV_FETCH_MAX_CODES:
+            _nav_fetch_by_code.popitem(last=False)
 
 
 _NAV_PUBLISH_LOCK = Lock()

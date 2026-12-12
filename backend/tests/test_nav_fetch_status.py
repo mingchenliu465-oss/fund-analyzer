@@ -79,3 +79,32 @@ def test_status_for_other_code_is_unknown_not_misattributed():
     _fetch_with_ak(RuntimeError("upstream exploded"))
     status = fund_service.last_nav_fetch_status("999999")
     assert status["status"] == "unknown"
+
+
+def test_nav_fetch_status_per_code_under_concurrency():
+    """并发取多只基金：后完成者不得覆盖先完成者的状态记录。"""
+    import threading
+
+    fund_service._record_nav_fetch("000001", "failed", "TimeoutError: slow")
+    fund_service._record_nav_fetch("161725", "ok")
+    # 旧单值记录下 000001 的状态已被覆盖成 unknown。
+    assert fund_service.last_nav_fetch_status("000001")["status"] == "failed"
+    assert fund_service.last_nav_fetch_status("161725")["status"] == "ok"
+    assert fund_service.last_nav_fetch_status("999999")["status"] == "unknown"
+    assert fund_service.last_nav_fetch_status()["code"] == "161725"
+
+    def record_many(code, status):
+        for _ in range(200):
+            fund_service._record_nav_fetch(code, status, code)
+
+    threads = [
+        threading.Thread(target=record_many, args=(code, status))
+        for code, status in [("000001", "failed"), ("161725", "ok"), ("510300", "empty")]
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for code, status in [("000001", "failed"), ("161725", "ok"), ("510300", "empty")]:
+        entry = fund_service.last_nav_fetch_status(code)
+        assert entry == {"code": code, "status": status, "reason": code}
