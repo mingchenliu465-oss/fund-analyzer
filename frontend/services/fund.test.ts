@@ -13,9 +13,53 @@ import {
   plainBacktestSummary,
   plainHistoryFrequencySummary,
   realizedProfit,
+  resolvePortfolioOverviewState,
   shouldRetryFundDetail,
   sumNullable,
+  type PortfolioOverview,
 } from "./fund";
+
+describe("resolvePortfolioOverviewState", () => {
+  const portfolio: PortfolioOverview = {
+    holdingCount: 1,
+    totalAssets: 100,
+    todayReturn: null,
+    todayReturnPct: null,
+    cumulativeReturn: null,
+    cumulativeReturnPct: null,
+    allocation: [],
+    riskLevel: null,
+    riskScore: null,
+  };
+  const query = { isPending: false, isError: false, data: portfolio };
+
+  it("首次加载且无数据时返回 loading", () => {
+    expect(resolvePortfolioOverviewState({ ...query, isPending: true, data: undefined })).toBe("loading");
+  });
+
+  it("请求失败且无数据时返回 error", () => {
+    expect(resolvePortfolioOverviewState({ ...query, isError: true, data: undefined })).toBe("error");
+  });
+
+  it("持仓数为 0 时返回 empty，优先于总资产缺失", () => {
+    const data = { ...portfolio, holdingCount: 0, totalAssets: null };
+    expect(resolvePortfolioOverviewState({ ...query, data })).toBe("empty");
+  });
+
+  it("确有持仓但总资产无法计算时返回 incomplete", () => {
+    const data = { ...portfolio, totalAssets: null };
+    expect(resolvePortfolioOverviewState({ ...query, data })).toBe("incomplete");
+  });
+
+  it("确有持仓且真实市值为 0 时返回 ready", () => {
+    const data = { ...portfolio, totalAssets: 0 };
+    expect(resolvePortfolioOverviewState({ ...query, data })).toBe("ready");
+  });
+
+  it("后台刷新失败时继续展示已有的完整持仓数据", () => {
+    expect(resolvePortfolioOverviewState({ ...query, isError: true })).toBe("ready");
+  });
+});
 
 // 排行/同类冷启动等待：成功空响应是真空，全部失败必须抛错，
 // 否则页面会把后端不可用误报成「暂无数据」且无重试入口。

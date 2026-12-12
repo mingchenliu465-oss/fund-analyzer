@@ -173,6 +173,7 @@ export interface ReturnRanking {
 }
 
 export interface PortfolioOverview {
+  holdingCount: number;
   totalAssets: number | null;
   /** 后端组合总览不提供日内变动时为 null —— 不填充 0，避免伪装成真实数据。 */
   todayReturn: number | null;
@@ -184,6 +185,19 @@ export interface PortfolioOverview {
   riskLevel: string | null;
   /** 综合风险评分始终为 null：无可复现定义。 */
   riskScore: number | null;
+}
+
+export function resolvePortfolioOverviewState(input: {
+  isPending: boolean;
+  isError: boolean;
+  data: PortfolioOverview | undefined;
+}): "loading" | "error" | "empty" | "incomplete" | "ready" {
+  const { data } = input;
+  if (!data) {
+    return input.isError && !input.isPending ? "error" : "loading";
+  }
+  if (data.holdingCount === 0) return "empty";
+  return data.totalAssets == null ? "incomplete" : "ready";
 }
 
 export interface MarketStatus {
@@ -778,21 +792,23 @@ const TYPE_COLORS: Record<string, string> = {
   "QDII": "#06b6d4",
 };
 
-function transformPortfolioToOverview(summary: RealPortfolioSummary): PortfolioOverview {
-  const holdings = summary.holdings ?? [];
+function buildPortfolioAllocation(
+  holdings: NonNullable<RealPortfolioSummary["holdings"]>,
+  totalValue: number | null
+): PortfolioOverview["allocation"] {
+  if (totalValue == null || totalValue <= 0) return [];
 
-  // 按基金类型汇总持仓市值，生成仓位分配
+  // 任一持仓缺少市值时，整组仓位比例均不可用。
   const typeValues: Record<string, number> = {};
   for (const h of holdings) {
+    if (h.current_value == null) return [];
     const type = h.fund_type || "其他";
-    typeValues[type] = (typeValues[type] ?? 0) + (h.current_value ?? 0);
+    typeValues[type] = (typeValues[type] ?? 0) + h.current_value;
   }
 
-  const totalValue = summary.total_value;
   const allocation: PortfolioOverview["allocation"] = [];
-
   for (const [category, value] of Object.entries(typeValues)) {
-    if (value > 0 && totalValue != null && totalValue > 0) {
+    if (value > 0) {
       allocation.push({
         category,
         weight: Math.round((value / totalValue) * 100),
@@ -800,7 +816,12 @@ function transformPortfolioToOverview(summary: RealPortfolioSummary): PortfolioO
       });
     }
   }
-  allocation.sort((a, b) => b.weight - a.weight);
+  return allocation.sort((a, b) => b.weight - a.weight);
+}
+
+function transformPortfolioToOverview(summary: RealPortfolioSummary): PortfolioOverview {
+  const holdings = summary.holdings ?? [];
+  const totalValue = summary.total_value;
 
   // 组合层没有真实风险指标（波动率 / 回撤）可用，因此**不产出**风险等级与评分。
   // 原实现按"股票型仓位占比"查表给 80/60/40/20/10，是没有依据的人为打分，
@@ -809,13 +830,14 @@ function transformPortfolioToOverview(summary: RealPortfolioSummary): PortfolioO
   const riskScore: number | null = null;
 
   return {
+    holdingCount: summary.holding_count ?? holdings.length,
     totalAssets: totalValue,
     // 不编造日内收益：/api/portfolio 不返回该字段，无数据即 null。
     todayReturn: null,
     todayReturnPct: null,
     cumulativeReturn: summary.total_profit,
     cumulativeReturnPct: summary.total_profit_pct,
-    allocation,
+    allocation: buildPortfolioAllocation(holdings, totalValue),
     riskLevel,
     riskScore,
   };

@@ -30,6 +30,7 @@ import {
   getPortfolioOverview,
   getFundRankingsPatient,
   getRecentlyWatched,
+  resolvePortfolioOverviewState,
 } from "@/services/fund";
 
 // ── 设计方向：「行情版」（与基金详情页同一套语言）──
@@ -95,11 +96,13 @@ const researchLinks = [
   },
 ];
 
-const emptyPortfolio: PortfolioOverviewData = {
-  totalAssets: 0, todayReturn: null, todayReturnPct: null,
-  cumulativeReturn: 0, cumulativeReturnPct: 0,
-  allocation: [], riskLevel: null, riskScore: null,
-};
+const PORTFOLIO_SUBTITLES = {
+  loading: "加载中",
+  error: "数据暂时不可用",
+  empty: "暂无持仓记录",
+  incomplete: "持仓估值不完整",
+  ready: "真实持仓数据",
+} as const;
 
 const MARKET_INDEX_CODE_BY_NAME: Record<string, string> = {
   上证指数: "sh000001",
@@ -134,7 +137,11 @@ export default function HomePage() {
     staleTime: STALE_TIME.recentlyWatched,
   });
 
-  const { data: marketIndices = [], isError: indicesFailed } = useQuery({
+  const {
+    data: marketIndices = [],
+    isError: indicesFailed,
+    isPending: indicesPending,
+  } = useQuery({
     queryKey: ["marketIndices"],
     queryFn: getMarketIndices,
     staleTime: STALE_TIME.marketIndices,
@@ -146,10 +153,20 @@ export default function HomePage() {
     staleTime: STALE_TIME.marketStatus,
   });
 
-  const { data: portfolio = emptyPortfolio, isError: portfolioFailed } = useQuery<PortfolioOverviewData>({
+  const {
+    data: portfolio,
+    isPending: portfolioPending,
+    isError: portfolioFailed,
+    refetch: portfolioRefetch,
+  } = useQuery<PortfolioOverviewData>({
     queryKey: ["portfolioOverview"],
     queryFn: getPortfolioOverview,
     staleTime: STALE_TIME.portfolioOverview,
+  });
+  const portfolioState = resolvePortfolioOverviewState({
+    data: portfolio,
+    isPending: portfolioPending,
+    isError: portfolioFailed,
   });
 
   // 报头日期行：只取本机日期，不请求后端、不推断交易日历。
@@ -275,31 +292,39 @@ export default function HomePage() {
                 我的组合总览
               </h2>
               <p className="mt-1 text-xs text-muted-foreground">
-                {portfolioFailed
-                  ? "数据暂时不可用"
-                  : portfolio.totalAssets == null
-                    ? "持仓估值不完整"
-                    : portfolio.totalAssets > 0
-                      ? "真实持仓数据"
-                      : "暂无持仓记录"}
+                {PORTFOLIO_SUBTITLES[portfolioState]}
               </p>
             </div>
-            <Link href="/portfolio">
-              <Button variant="outline" size="sm" className="h-8 rounded-none px-3">
-                {portfolio.totalAssets != null && portfolio.totalAssets > 0 ? "查看详情" : "录入持仓"}
-                <ArrowRight className="ml-1 h-3 w-3" />
-              </Button>
-            </Link>
+            {portfolioState !== "loading" && portfolioState !== "error" && (
+              <Link href="/portfolio">
+                <Button variant="outline" size="sm" className="h-8 rounded-none px-3">
+                  {portfolioState === "empty" ? "录入持仓" : "查看详情"}
+                  <ArrowRight className="ml-1 h-3 w-3" />
+                </Button>
+              </Link>
+            )}
           </div>
-          {portfolioFailed ? (
+          {portfolioState === "loading" ? (
+            <div className="py-12 text-center text-sm text-muted-foreground">加载中…</div>
+          ) : portfolioState === "error" ? (
             <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
               <PieChart className="mb-3 h-10 w-10 opacity-30" />
               <p className="text-sm font-medium">数据暂时不可用，请重新加载。</p>
               <p className="mt-1 text-xs">未使用任何替代数据</p>
+              <Button size="sm" className="mt-3 h-8 rounded-none px-3" onClick={() => portfolioRefetch()}>
+                重试
+              </Button>
             </div>
-          ) : portfolio.totalAssets != null && portfolio.totalAssets > 0 ? (
-            <PortfolioOverview data={portfolio} />
-          ) : (
+          ) : portfolioState === "incomplete" ? (
+            <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+              <PieChart className="mb-3 h-10 w-10 opacity-30" />
+              <p className="text-sm font-medium">持仓估值不完整</p>
+              <p className="mt-1 text-xs">已有持仓，部分净值暂不可用，总资产暂无法计算。</p>
+              <Link href="/portfolio" className="mt-3 text-sm font-medium text-accent hover:underline">
+                查看持仓
+              </Link>
+            </div>
+          ) : portfolioState === "empty" ? (
             <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
               <PieChart className="mb-3 h-10 w-10 opacity-30" />
               <p className="text-sm font-medium">暂无持仓数据</p>
@@ -311,7 +336,9 @@ export default function HomePage() {
                 </Button>
               </Link>
             </div>
-          )}
+          ) : portfolioState === "ready" && portfolio ? (
+            <PortfolioOverview data={portfolio} />
+          ) : null}
         </div>
 
         <div className="min-w-0">
@@ -321,7 +348,9 @@ export default function HomePage() {
             </h2>
             <p className="mt-1 text-xs text-muted-foreground">主要宽基指数收盘情况</p>
           </div>
-          {marketIndices.length > 0 ? (
+          {indicesPending ? (
+            <div className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
+          ) : marketIndices.length > 0 ? (
             <div className="mt-2">
               {marketIndices.map((item) => (
                 <Link

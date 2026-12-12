@@ -31,6 +31,7 @@ import {
   getMarketIndices,
   getMarketStatus,
 } from "@/services/fund";
+import { periodReturnInfo } from "./analytics";
 
 const PERIODS: { key: NavPeriod; label: string }[] = [
   { key: "日K", label: "日K" },
@@ -150,11 +151,13 @@ export default function MarketIndexDetailPage() {
   });
 
   const analytics = useMemo(() => calculateAnalytics(dailyData), [dailyData]);
+  const { daily, weekly, monthly, yearly } = analytics.returns;
   const displayName = profile?.name ?? snapshot?.name ?? code;
   const latestValue = snapshot?.value ?? formatIndexValue(analytics.latest?.close);
   const dailyReturn = snapshot
     ? snapshot.change * 0.01
-    : analytics.returns.daily;
+    : daily?.value ?? null;
+  const dailyTrend = trendFor(dailyReturn);
 
   if (!code) {
     return <IndexNotFound message="缺少指数代码" />;
@@ -210,14 +213,14 @@ export default function MarketIndexDetailPage() {
                 <div className="text-xs text-muted-foreground">日涨跌幅</div>
                 <div
                   className={`mt-1 flex items-center gap-1 text-2xl font-semibold tabular-nums sm:justify-end ${
-                    dailyReturn >= 0 ? "text-positive" : "text-negative"
+                    TREND_COLORS[dailyTrend]
                   }`}
                 >
-                  {dailyReturn >= 0 ? (
+                  {dailyTrend === "up" ? (
                     <TrendingUp className="h-5 w-5" />
-                  ) : (
+                  ) : dailyTrend === "down" ? (
                     <TrendingDown className="h-5 w-5" />
-                  )}
+                  ) : null}
                   {formatOptionalPercent(dailyReturn)}
                 </div>
               </div>
@@ -243,10 +246,10 @@ export default function MarketIndexDetailPage() {
 
       <div className="mb-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
-          title="近一年收益"
-          value={formatOptionalPercent(analytics.returns.yearly)}
-          trend={trendFor(analytics.returns.yearly)}
-          subtitle="近 250 个交易日"
+          title={yearly ? periodLabel("近一年收益", yearly) : "区间收益"}
+          value={formatOptionalPercent(yearly?.value ?? null)}
+          trend={trendFor(yearly?.value ?? null)}
+          subtitle={periodSubtitle(yearly)}
           icon={TrendingUp}
           delay={0.1}
         />
@@ -283,19 +286,22 @@ export default function MarketIndexDetailPage() {
         className="mb-5 grid grid-cols-3 gap-3"
       >
         {[
-          { label: "日收益", value: dailyReturn },
-          { label: "周收益", value: analytics.returns.weekly },
-          { label: "月收益", value: analytics.returns.monthly },
-        ].map((item) => (
-          <div key={item.label} className="rounded-2xl border border-border bg-background p-4">
-            <div className="text-xs text-muted-foreground">{item.label}</div>
-            <div
-              className={`mt-1 text-xl font-semibold tabular-nums ${
-                item.value >= 0 ? "text-positive" : "text-negative"
-              }`}
-            >
-              {formatOptionalPercent(item.value)}
+          // 日收益优先用快照涨跌（与页首一致）；无快照时才用历史区间，
+          // 历史不足时按实际交易日标注，不冒充完整周/月收益。
+          { label: "日收益", info: snapshot ? null : daily, value: dailyReturn, showRange: !snapshot },
+          { label: "周收益", info: weekly, value: weekly?.value ?? null, showRange: true },
+          { label: "月收益", info: monthly, value: monthly?.value ?? null, showRange: true },
+        ].map(({ label, info, value, showRange }) => (
+          <div key={label} className="rounded-2xl border border-border bg-background p-4">
+            <div className="text-xs text-muted-foreground">{periodLabel(label, info)}</div>
+            <div className={`mt-1 text-xl font-semibold tabular-nums ${TREND_COLORS[trendFor(value)]}`}>
+              {formatOptionalPercent(value)}
             </div>
+            {showRange && !info?.complete && (
+              <div className="mt-1 text-xs text-muted-foreground">
+                {periodSubtitle(info)}
+              </div>
+            )}
           </div>
         ))}
       </motion.div>
@@ -464,12 +470,7 @@ function calculateAnalytics(data: KlinePoint[]) {
     .sort((a, b) => a.date.localeCompare(b.date));
   const latest = points.at(-1);
 
-  const periodReturn = (sessions: number): number => {
-    if (points.length < 2) return Number.NaN;
-    const startIndex = Math.max(0, points.length - 1 - sessions);
-    const start = points[startIndex].close;
-    return start > 0 && latest ? latest.close / start - 1 : Number.NaN;
-  };
+  const periodReturn = (sessions: number) => periodReturnInfo(points, sessions);
 
   const dailyReturns: number[] = [];
   let peak = 0;
@@ -515,13 +516,30 @@ function calculateAnalytics(data: KlinePoint[]) {
   };
 }
 
-function trendFor(value: number): "up" | "down" | "neutral" {
-  if (!Number.isFinite(value)) return "neutral";
+function periodLabel(label: string, info: ReturnType<typeof periodReturnInfo>): string {
+  return info && !info.complete ? `近 ${info.sessions} 个交易日收益` : label;
+}
+
+function periodSubtitle(info: ReturnType<typeof periodReturnInfo>): string {
+  if (!info) return "历史数据不足";
+  return info.complete
+    ? `近 ${info.sessions} 个交易日`
+    : `${info.startDate} 至 ${info.endDate}`;
+}
+
+const TREND_COLORS = {
+  up: "text-positive",
+  down: "text-negative",
+  neutral: "text-muted-foreground",
+};
+
+function trendFor(value: number | null): "up" | "down" | "neutral" {
+  if (value == null || !Number.isFinite(value)) return "neutral";
   return value >= 0 ? "up" : "down";
 }
 
-function formatOptionalPercent(value: number): string {
-  return Number.isFinite(value) ? formatPercent(value) : "--";
+function formatOptionalPercent(value: number | null): string {
+  return value != null && Number.isFinite(value) ? formatPercent(value) : "--";
 }
 
 function formatOptionalNumber(value: number): string {
