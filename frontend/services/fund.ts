@@ -1120,6 +1120,129 @@ export async function getComparison(
   return result;
 }
 
+// ── 组合实验室（仅历史情景，不读写真实持仓）──
+
+export type PortfolioLabRebalance = "none" | "monthly" | "quarterly" | "yearly";
+
+export interface PortfolioLabPayload {
+  items: { code: string; weight: number }[];
+  range: ComparisonRange;
+  rebalance: PortfolioLabRebalance;
+  hypothetical_amount: number;
+}
+
+export interface PortfolioLabFund extends Omit<ComparisonFund, "metrics" | "drawdown_episodes" | "series"> {
+  target_weight: number;
+  start_weight: number | null;
+  end_weight: number | null;
+  end_value: number | null;
+  contribution: number | null;
+  standalone_total_return: number | null;
+}
+
+export interface PortfolioLabMetrics extends Required<ComparisonMetrics> {
+  start_value: number;
+  end_value: number;
+  start_balance: number;
+  end_balance: number;
+}
+
+export interface PortfolioLabCorrelation {
+  codes: string[];
+  matrix: (number | null)[][];
+  sample_counts: number[][];
+}
+
+export interface PortfolioLabResult extends Omit<ComparisonResult, "funds"> {
+  rebalance: PortfolioLabRebalance;
+  rebalance_dates: string[];
+  hypothetical_amount: number;
+  funds: PortfolioLabFund[];
+  metrics: PortfolioLabMetrics | null;
+  drawdown_episodes: DrawdownEpisode[];
+  yearly: {
+    year: number;
+    return: number | null;
+    start_date: string;
+    end_date: string;
+    partial: boolean;
+  }[];
+  series: { date: string; value: number; normalized: number }[];
+  weight_snapshots: { date: string; weights: Record<string, number> }[];
+  correlation: PortfolioLabCorrelation | null;
+}
+
+function validCorrelation(c: PortfolioLabCorrelation): boolean {
+  const { codes, matrix, sample_counts: counts } = c;
+  return Array.isArray(codes) && codes.length > 0 &&
+    Array.isArray(matrix) && matrix.length === codes.length &&
+    Array.isArray(counts) && counts.length === codes.length &&
+    codes.every((code, i) =>
+      typeof code === "string" &&
+      Array.isArray(matrix[i]) && matrix[i].length === codes.length &&
+      matrix[i].every((v) => v === null || Number.isFinite(v)) &&
+      Array.isArray(counts[i]) && counts[i].length === codes.length &&
+      counts[i].every(Number.isFinite)
+    );
+}
+
+function validLabResult(r: PortfolioLabResult, payload: PortfolioLabPayload): boolean {
+  const text = (v: unknown) => typeof v === "string";
+  const textOrNull = (v: unknown) => v === null || text(v);
+  const numberOrNull = (v: unknown) => v === null || Number.isFinite(v);
+  if (!r || !Array.isArray(r.funds) || r.funds.length !== payload.items.length ||
+      !r.funds.every((f) => f && text(f.code) && text(f.status) &&
+        [f.name, f.unavailable_reason, f.nav_status, f.data_start, f.data_end].every(textOrNull) &&
+        numberOrNull(f.observations_total) && Number.isFinite(f.target_weight) &&
+        [f.observations_in_range, f.observations_common, f.dropped_by_intersection].every(Number.isFinite)) ||
+      !payload.items.every(({ code }) => r.funds.some((f) => f.code === code)) ||
+      !Array.isArray(r.definitions) || !r.definitions.every(text) ||
+      !Array.isArray(r.rebalance_dates) || !r.rebalance_dates.every(text) ||
+      !Array.isArray(r.drawdown_episodes) || !Array.isArray(r.yearly) ||
+      !Array.isArray(r.weight_snapshots) || !Array.isArray(r.series) ||
+      !text(r.requested_end_date) || !textOrNull(r.requested_start_date) ||
+      !textOrNull(r.common_start_date) || !textOrNull(r.common_end_date) ||
+      !Number.isFinite(r.common_observations) || !Number.isFinite(r.min_common_observations) ||
+      !Number.isFinite(r.hypothetical_amount) || !text(r.generated_at) ||
+      r.requested_range !== payload.range || r.rebalance !== payload.rebalance) return false;
+
+  if (r.status === "not_comparable") {
+    return typeof r.reason === "string" && r.metrics === null && !r.series.length && r.correlation === null;
+  }
+  const m = r.metrics;
+  return r.status === "ok" && !!m &&
+    [m.start_value, m.end_value, m.start_balance, m.end_balance, m.total_return,
+      m.max_drawdown, m.volatility_sample_count].every(Number.isFinite) &&
+    textOrNull(m.max_drawdown_peak_date) && textOrNull(m.max_drawdown_trough_date) &&
+    numberOrNull(m.annualized_return) && numberOrNull(m.annualized_volatility) &&
+    r.funds.every((f) => [f.start_weight, f.end_weight, f.end_value, f.contribution].every(Number.isFinite) &&
+      numberOrNull(f.standalone_total_return)) &&
+    r.series.length > 0 && r.series.every((p) => p && text(p.date) &&
+      Number.isFinite(p.value) && Number.isFinite(p.normalized)) &&
+    r.weight_snapshots.every((p) => p && text(p.date) && p.weights &&
+      typeof p.weights === "object" && !Array.isArray(p.weights) && Object.values(p.weights).every(Number.isFinite)) &&
+    r.yearly.every((y) => y && Number.isInteger(y.year) && numberOrNull(y.return) &&
+      text(y.start_date) && text(y.end_date) && typeof y.partial === "boolean") &&
+    r.drawdown_episodes.every((e) => e && text(e.peak_date) && text(e.trough_date) &&
+      textOrNull(e.recovery_date) && [e.max_drawdown, e.decline_days, e.underwater_days].every(Number.isFinite) &&
+      typeof e.recovered === "boolean" && numberOrNull(e.recovery_days)) &&
+    (r.correlation === null || (!!r.correlation && validCorrelation(r.correlation)));
+}
+
+export async function simulatePortfolioLab(payload: PortfolioLabPayload): Promise<PortfolioLabResult> {
+  const result = await fetchJson<PortfolioLabResult>(
+    "/api/portfolio-lab/simulate",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    DETAIL_TIMEOUT_MS
+  );
+  if (!validLabResult(result, payload)) throw new Error("组合模拟接口返回结构异常");
+  return result;
+}
+
 // ── 数据源状态总览（GET /api/data-status）──
 // null 表示该信息未被登记/无法汇总，如实展示「未登记/未知」，不推算补齐。
 

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion } from "framer-motion";
-import { BarChart3, PieChart, FileText, Home, Scale, Menu, X, Sparkles, History, FlaskConical, DatabaseZap } from "lucide-react";
+import { BarChart3, Beaker, PieChart, FileText, Home, Scale, Menu, X, Sparkles, History, FlaskConical, DatabaseZap } from "lucide-react";
 import { useState } from "react";
 
 const SERIF = "'Noto Serif CJK SC', 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif";
@@ -23,6 +23,7 @@ const navGroups = [
     title: "组合",
     items: [
       { href: "/portfolio", label: "我的组合", icon: PieChart },
+      { href: "/portfolio-lab", label: "组合实验室", icon: Beaker },
       { href: "/insights", label: "组合洞察", icon: Sparkles },
       { href: "/review", label: "投资复盘", icon: FileText },
     ],
