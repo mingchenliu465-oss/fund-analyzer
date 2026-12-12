@@ -32,28 +32,56 @@ from services import fund_service
 logger = logging.getLogger(__name__)
 
 
-def _bootstrap_volatility_ci(returns: np.ndarray, code: str) -> ConfidenceInterval | None:
-    """用固定种子的移动区块 Bootstrap 估计年化波动率区间。
+def _valid_block_starts(sample_size: int, block_size: int, break_before: set[int]) -> np.ndarray:
+    """循环区块的合法起点：区块（环绕）不得跨越数据缺口断点。
 
-    净值收益有时间相关性，因此每次抽样保留短连续区块，而不是逐日独立抽样。
-    确定性区块抽样使同一份数据的结果可复现。
+    break_before 是收益数组中新数据段的起始下标。无断点时全部起点合法
+    （纯循环区块）；有断点时，凡区块内部包含断点的起点一律排除，
+    避免把缺口两侧不相邻的收益拼成连续区块。
+    """
+    starts = []
+    for start in range(sample_size):
+        positions = {(start + offset) % sample_size for offset in range(1, block_size)}
+        if positions & break_before:
+            continue
+        starts.append(start)
+    return np.asarray(starts, dtype=np.int64)
+
+
+def _bootstrap_volatility_ci(
+    returns: np.ndarray, code: str, break_before: set[int] | None = None
+) -> ConfidenceInterval | None:
+    """用循环区块 Bootstrap（固定种子 RNG 独立抽取区块起点）估计年化波动率区间。
+
+    净值收益有时间相关性，因此每次抽样保留短连续区块，越过序列末尾时从头继续。
+    固定种子使同一基金、同一份数据的结果可复现。break_before 标记数据缺口
+    后的新段起点，区块不跨缺口；合法起点为空时返回 None。
     """
     sample_size = len(returns)
-    if sample_size < 20:
+    if sample_size < 20 or not np.isfinite(returns).all():
         return None
 
     block_size = max(2, round(sample_size ** (1 / 3)))
+    valid_starts = _valid_block_starts(sample_size, block_size, break_before or set())
+    # 极端分段（每段都短于区块）时合法起点可能只剩环绕区块一个，
+    # 600 次抽样会重复同一区块、给出虚假零宽区间。合法起点过少或
+    # 可被抽到的位置覆盖率过低时判不可用，不输出退化区间。
+    covered = {
+        (int(start) + offset) % sample_size
+        for start in valid_starts
+        for offset in range(block_size)
+    }
+    if len(valid_starts) < 5 or len(covered) < sample_size * 0.8:
+        return None
     seed = 20_261_005 + sum(ord(char) for char in code)
     estimates = np.empty(600, dtype=float)
     offsets = np.arange(block_size)
     block_count = (sample_size + block_size - 1) // block_size
-    block_index = np.arange(block_count, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    starts = valid_starts[rng.integers(0, len(valid_starts), size=(len(estimates), block_count))]
 
-    for index in range(len(estimates)):
-        # 以确定性整数序列选择现有连续收益区块。它只重排已有观测，
-        # 不会生成或补造任何金融数据。
-        starts = (seed + index * 12_345 + block_index * 1_103_515_245) % sample_size
-        positions = (starts[:, None] + offsets).reshape(-1)[:sample_size] % sample_size
+    for index, block_starts in enumerate(starts):
+        positions = (block_starts[:, None] + offsets).reshape(-1)[:sample_size] % sample_size
         estimates[index] = float(np.std(returns[positions], ddof=0) * np.sqrt(252))
 
     lower, upper = np.quantile(estimates, [0.025, 0.975])
@@ -97,7 +125,26 @@ def statistics_audit(
     max_gap_days = 10
     across_gap = usable["净值日期"].dt.normalize().diff().dt.days > max_gap_days
     excluded_count = int(across_gap.sum())
-    returns = usable["_basis"].pct_change(fill_method=None).mask(across_gap).dropna()
+    raw_returns = usable["_basis"].pct_change(fill_method=None)
+    returns = raw_returns.mask(across_gap).dropna()
+    # Bootstrap 区块不得跨数据缺口：记录收益数组中新数据段的起始下标。
+    # 与 returns 的构造同步：跨缺口行排除，pct_change 的 NaN 行同样不计数，
+    # 保证 break_before 下标与 returns 数组严格对齐。
+    break_before: set[int] = set()
+    kept = 0
+    pending_break = False
+    gap_flags = across_gap.fillna(False).to_numpy(dtype=bool)
+    raw_values = raw_returns.to_numpy(dtype=float)
+    for position in range(1, len(usable)):
+        if gap_flags[position]:
+            pending_break = True
+            continue
+        if not np.isfinite(raw_values[position]):
+            continue
+        if pending_break and kept > 0:
+            break_before.add(kept)
+        pending_break = False
+        kept += 1
 
     outliers: list[ReturnOutlier] = []
     if len(returns) >= 5:
@@ -117,16 +164,18 @@ def statistics_audit(
     notes = [
         "收益、异常标记和波动率均以累计净值为基准，收益不等同于分红再投资的精确总回报。",
         "异常点仅提示复核，未被删除或修正。",
-        "波动率区间使用确定性移动区块 Bootstrap（95% 置信水平），结果可复现。",
+        "波动率区间使用循环区块 Bootstrap（固定种子 RNG 独立抽取区块起点），置信水平为 95%，结果可复现。",
     ]
     if excluded_count:
         notes.append(
             f"排除 {excluded_count} 个跨缺口收益，未计入波动率和异常标记"
             f"（相邻有效净值间隔超过 {max_gap_days} 个自然日）。"
         )
-    volatility_ci = _bootstrap_volatility_ci(returns_array, upper)
-    if volatility_ci is None:
+    volatility_ci = _bootstrap_volatility_ci(returns_array, upper, break_before)
+    if len(returns_array) < 20:
         notes.append("有效日收益少于 20 个，暂不计算波动率置信区间。")
+    elif volatility_ci is None:
+        notes.append("日收益含非有限值或数据缺口后无合法区块，暂不计算波动率置信区间。")
 
     status = "review" if duplicate_dates or non_positive_navs or outliers else "available"
     if len(returns) < 2:
