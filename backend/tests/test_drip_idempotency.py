@@ -237,3 +237,55 @@ def test_different_fund_same_terms_is_not_a_duplicate(snapshot):
             "SELECT fund_code FROM holdings ORDER BY fund_code, buy_date"
         )]
     assert codes == ["000001"] * len(DATES) + ["000002"] * len(DATES)
+
+
+def test_drip_lookup_indexes_exist_and_are_used(tmp_path, monkeypatch):
+    """定投查重两条路径（幂等键/自然键回退）都应走索引而非全表扫描。"""
+    import database
+
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "portfolio.db")
+    database.init_db()
+    conn = database.get_connection()
+    try:
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+        assert "idx_holdings_drip_key" in names
+        assert "idx_holdings_drip_natural_key" in names
+
+        conn.execute(
+            "INSERT INTO holdings (fund_code, fund_name, buy_date, buy_amount,"
+            " notes, drip_key) VALUES ('000001', '测试', '2026-01-05', 100,"
+            " '自动定投', '000001|2026-01-05|100|自动定投')"
+        )
+        conn.execute(
+            "INSERT INTO holdings (fund_code, fund_name, buy_date, buy_amount,"
+            " notes) VALUES ('000002', '旧记录', '2026-01-05', 100, '自动定投')"
+        )
+        # 足量填充行 + ANALYZE，避免优化器因表太小选全表扫描误报。
+        conn.executemany(
+            "INSERT INTO holdings (fund_code, fund_name, buy_date, buy_amount,"
+            " notes, drip_key) VALUES (?, '填充', '2025-01-02', 50, 'x', ?)",
+            [(f"{i:06d}", f"key-{i}") for i in range(2000)],
+        )
+        conn.commit()
+        conn.execute("ANALYZE")
+        plan = " ".join(
+            str(row[3])
+            for row in conn.execute(
+                """EXPLAIN QUERY PLAN SELECT 1 FROM holdings
+                   WHERE drip_key = ?
+                      OR (drip_key IS NULL AND upper(fund_code) = upper(?)
+                          AND buy_date = ? AND buy_amount = ? AND notes = ?)
+                   LIMIT 1""",
+                ["000001|2026-01-05|100|自动定投", "000002",
+                 "2026-01-05", 100, "自动定投"],
+            )
+        )
+        assert "idx_holdings_drip_key" in plan, plan
+        assert "idx_holdings_drip_natural_key" in plan, plan
+    finally:
+        conn.close()

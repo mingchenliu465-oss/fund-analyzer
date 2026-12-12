@@ -58,6 +58,19 @@ def init_db() -> None:
     if "drip_key" not in columns:
         # 定投幂等键：生成时写入、之后不可变，备注被编辑也不影响查重。
         conn.execute("ALTER TABLE holdings ADD COLUMN drip_key TEXT")
+    # 定投查重索引：每期生成都要按幂等键查一次，无键旧记录回退到
+    # 自然键（代码+日期+金额+备注）。两条路径都建索引，避免持仓
+    # 变多后逐期全表扫描。只建普通索引不建唯一约束：历史数据可能
+    # 已有重复自然键，唯一索引会让迁移直接失败。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_holdings_drip_key "
+        "ON holdings(drip_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_holdings_drip_natural_key "
+        "ON holdings(upper(fund_code), buy_date, buy_amount, notes) "
+        "WHERE drip_key IS NULL"
+    )
     conn.commit()
     conn.close()
 
