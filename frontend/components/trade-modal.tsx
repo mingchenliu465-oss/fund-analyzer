@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { formatCurrency, formatPercentValue, realizedProfit } from "@/services/fund";
+import { formatCurrency, formatPercentValue, realizedProfit, todayInShanghai } from "@/services/fund";
 import type { HoldingItem, HoldingCreate, SellFormData } from "@/services/fund";
 
 interface TradeModalProps {
@@ -24,7 +24,7 @@ export function TradeModal({
   onConfirmSell,
   onConfirmEdit,
 }: TradeModalProps) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayInShanghai();
   const initialSellNav = holding.current_nav != null ? String(holding.current_nav) : "";
   const formKey = `${mode}:${holding.id}`;
   const [formOwner, setFormOwner] = useState(formKey);
@@ -40,7 +40,7 @@ export function TradeModal({
   const [buyAmount, setBuyAmount] = useState(String(holding.buy_amount));
   const [buyNav, setBuyNav] = useState(String(holding.buy_nav));
   const [shares, setShares] = useState(String(holding.shares));
-  const [fee, setFee] = useState(String(holding.fee));
+  const [fee, setFee] = useState(holding.fee != null ? String(holding.fee) : "");
   const [notes, setNotes] = useState(holding.notes ?? "");
 
   // 弹窗实例复用时，仅在持仓或模式切换后重置两组表单，保留同一笔的用户输入。
@@ -54,7 +54,7 @@ export function TradeModal({
     setBuyAmount(String(holding.buy_amount));
     setBuyNav(String(holding.buy_nav));
     setShares(String(holding.shares));
-    setFee(String(holding.fee));
+    setFee(holding.fee != null ? String(holding.fee) : "");
     setNotes(holding.notes ?? "");
   }
 
@@ -191,12 +191,14 @@ export function TradeModal({
           {preview != null && (
             <div
               className={`rounded-xl p-3 text-center text-sm font-medium ${
-                preview.profit >= 0
+                preview.profit > 0
                   ? "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
-                  : "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
+                  : preview.profit < 0
+                    ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
+                    : "bg-muted text-muted-foreground"
               }`}
             >
-              预估实现盈亏：{preview.profit >= 0 ? "+" : "-"}{formatCurrency(Math.abs(preview.profit))}
+              预估实现盈亏：{preview.profit > 0 ? "+" : preview.profit < 0 ? "-" : ""}{formatCurrency(Math.abs(preview.profit))}
               {preview.profitPct != null && ` (${formatPercentValue(preview.profitPct)})`}
             </div>
           )}

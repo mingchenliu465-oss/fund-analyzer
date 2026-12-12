@@ -46,6 +46,7 @@ import {
   deleteHolding,
   updateHolding,
   realizedProfit,
+  profitToneClass,
 } from "@/services/fund";
 
 type Tab = "active" | "sold";
@@ -152,7 +153,8 @@ export default function PortfolioPage() {
     // 首次持仓返回时跳过重复请求，若同时切换了周期则仍需拉取新周期。
     if (portfolio && !skippedInitialHistoryRefresh.current) {
       skippedInitialHistoryRefresh.current = true;
-      if (historyRequestPeriod.current === historyPeriod) return;
+      // 首次请求已失败时不能跳过：重试持仓成功后历史也要重新拉取。
+      if (historyRequestPeriod.current === historyPeriod && !historyFailed) return;
     }
     historyRequestPeriod.current = historyPeriod;
     const guard = historyRequests.current;
@@ -176,7 +178,7 @@ export default function PortfolioPage() {
   useEffect(() => {
     if (portfolio && !skippedInitialAttributionRefresh.current) {
       skippedInitialAttributionRefresh.current = true;
-      return;
+      if (!attributionFailed) return;
     }
     const guard = attributionRequests.current;
     const token = guard.next();
@@ -377,7 +379,7 @@ export default function PortfolioPage() {
   const totalCost = portfolio?.total_cost ?? null;
   const totalProfit = portfolio?.total_profit ?? null;
   // 估值缺失不能补零，否则会把未知盈亏显示为持平或上涨。
-  const isUp = totalProfit != null && totalProfit >= 0;
+  const isUp = totalProfit != null && totalProfit > 0;
   const holdingsLoadFailed = portfolio == null && !!error;
 
   if (loading)
@@ -467,7 +469,7 @@ export default function PortfolioPage() {
                 ).map(([key, label]) => (
                   <button
                     key={key}
-                    onClick={() => setHistoryPeriod(key)}
+                    onClick={() => { setHistoryPeriod(key); setHistoryData([]); setHistoryFailed(false); }}
                     className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
                       historyPeriod === key
                         ? "bg-background shadow-sm text-foreground"
@@ -595,7 +597,7 @@ export default function PortfolioPage() {
         <MetricCard
           title="浮动盈亏"
           value={totalProfit != null ? `¥${totalProfit.toLocaleString()}` : "不可用"}
-          trend={totalProfit != null ? (isUp ? "up" : "down") : "neutral"}
+          trend={totalProfit == null || totalProfit === 0 ? "neutral" : isUp ? "up" : "down"}
           trendValue={
             totalProfit != null && portfolio?.total_profit_pct != null
               ? `${portfolio.total_profit_pct > 0 ? "+" : ""}${portfolio.total_profit_pct.toFixed(2)}%`
@@ -1315,12 +1317,12 @@ function SoldTable({ holdings }: { holdings: HoldingItem[] }) {
                 </td>
                 <td
                   className={`px-4 py-3 text-right tabular-nums font-medium ${
-                    realized == null ? "" : realized.profit >= 0 ? "text-positive" : "text-negative"
+                    profitToneClass(realized?.profit)
                   }`}
                 >
                   {realized != null ? (
                     <>
-                      {realized.profit >= 0 ? "+" : ""}¥{realized.profit.toLocaleString()}
+                      {realized.profit > 0 ? "+" : ""}¥{realized.profit.toLocaleString()}
                       {realized.profitPct != null && (
                         <>
                           <br />

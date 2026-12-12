@@ -17,6 +17,9 @@ import {
   resolvePortfolioOverviewState,
   shouldRetryFundDetail,
   sumNullable,
+  todayInShanghai,
+  profitToneClass,
+  escapeCsvCell,
   type PortfolioOverview,
 } from "./fund";
 
@@ -362,5 +365,42 @@ describe("基金详情重试策略：非 404 失败退避重试，最多再试 3
 
   it("退避间隔依次为 1s、2s、4s", () => {
     expect([0, 1, 2].map(fundDetailRetryDelay)).toEqual([1000, 2000, 4000]);
+  });
+});
+
+describe("profitToneClass / todayInShanghai / escapeCsvCell", () => {
+  it("真实零盈亏中性，正红负绿，缺失中性", () => {
+    expect(profitToneClass(0)).toBe("");
+    expect(profitToneClass(1)).toBe("text-positive");
+    expect(profitToneClass(-1)).toBe("text-negative");
+    expect(profitToneClass(null)).toBe("");
+  });
+
+  it("北京时间凌晨按上海日期，不用 UTC 日期", () => {
+    // 2026-12-11T16:30Z = 北京时间 2026-12-12 00:30
+    expect(todayInShanghai(new Date("2026-12-11T16:30:00Z"))).toBe("2026-12-12");
+  });
+
+  it("CSV 公式注入防护且不改纯数字百分比", () => {
+    expect(escapeCsvCell("=HYPERLINK(\"x\")")).toBe('"\'=HYPERLINK(""x"")"');
+    expect(escapeCsvCell("-1.23%")).toBe('"-1.23%"');
+    expect(escapeCsvCell("普通基金")).toBe('"普通基金"');
+  });
+
+  it("持仓数为 0 但总资产为正时判 incomplete 不判 empty", () => {
+    const data = {
+      holdingCount: 0,
+      totalAssets: 10000,
+      todayReturn: null,
+      todayReturnPct: null,
+      cumulativeReturn: null,
+      cumulativeReturnPct: null,
+      allocation: [],
+      riskLevel: null,
+      riskScore: null,
+    } as PortfolioOverview;
+    expect(
+      resolvePortfolioOverviewState({ isPending: false, isError: false, data })
+    ).toBe("incomplete");
   });
 });

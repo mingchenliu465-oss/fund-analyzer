@@ -26,6 +26,7 @@ import {
   getFundKlineHistory,
   searchFunds,
   formatPercent,
+  escapeCsvCell,
 } from "@/services/fund";
 
 const COLORS = ["#0071e3", "#ff3b30", "#00a550", "#ff9500", "#af52de", "#5856d6"];
@@ -211,7 +212,7 @@ export default function ComparePage() {
       ...comparisonRows.map((row) => [row.label, ...row.cells.map((cell) => cell.text)]),
     ];
     const csv = rows
-      .map((row) => row.map((value) => `"${value.replace(/"/g, '""')}"`).join(","))
+      .map((row) => row.map(escapeCsvCell).join(","))
       .join("\r\n");
     const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -380,7 +381,7 @@ export default function ComparePage() {
             </Button>
           </div>
           <p className="px-4 pb-3 text-xs text-muted-foreground">
-            各基金的指标口径与数据日期可能不同，不可直接排名；stale 表示快照数据，缺失指标显示「不可用」，导出时留空。
+            各基金的指标口径与数据日期可能不同，不可直接排名；数据状态为「更新滞后」表示净值观测日期滞后（不等于快照恢复，快照会单独标注生成时间）；缺失指标显示「不可用」，导出时留空。
           </p>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">

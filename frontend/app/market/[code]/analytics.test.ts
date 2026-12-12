@@ -47,17 +47,35 @@ describe("periodReturnInfo", () => {
     expect(points[0].date).toBe("2025-01-03");
   });
 
-  it("过滤非正和非有限收盘价后再判断实际交易日数", () => {
+  it("端点收盘价非正或非有限时不可算，不用相邻值冒充端点", () => {
     const points = [0, 100, -1, Number.NaN, 110, Infinity].map((close, index) => ({
       date: `2025-01-0${index + 1}`,
       close,
     }));
-    expect(periodReturnInfo(points, 5)).toEqual({
+    expect(periodReturnInfo(points, 5)).toBeNull();
+  });
+
+  it("中间交易日缺失仍占一个交易日，不把跨多日收益标成单日", () => {
+    const points = [
+      { date: "2025-01-06", close: 100 },
+      { date: "2025-01-07", close: Number.NaN },
+      { date: "2025-01-08", close: 110 },
+    ];
+    expect(periodReturnInfo(points, 1)).toBeNull();
+    expect(periodReturnInfo(points, 2)).toEqual({
       value: 110 / 100 - 1,
-      sessions: 1,
-      startDate: "2025-01-02",
-      endDate: "2025-01-05",
-      complete: false,
+      sessions: 2,
+      startDate: "2025-01-06",
+      endDate: "2025-01-08",
+      complete: true,
     });
+  });
+
+  it("同一日期重复行情只计一个交易日", () => {
+    const points = [
+      { date: "2025-01-06", close: 100 },
+      { date: "2025-01-06", close: 105 },
+    ];
+    expect(periodReturnInfo(points, 1)).toBeNull();
   });
 });

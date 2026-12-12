@@ -38,6 +38,7 @@ import {
   formatPercentValue,
   realizedProfit,
   sumNullable,
+  profitToneClass,
 } from "@/services/fund";
 
 export default function ReviewPage() {
@@ -125,14 +126,14 @@ export default function ReviewPage() {
       insights.push({
         icon: Trophy,
         title: "最佳表现",
-        content: `${bestHolding.fund_name} 盈利 ${bestHolding.profit_pct.toFixed(2)}%，是当前持仓中表现最好的基金。`,
+        content: `${bestHolding.fund_name} 盈利 ${bestHolding.profit_pct.toFixed(2)}%，是收益率可计算的持仓中表现最好的基金。`,
       });
     }
     if (worstHolding && worstHolding.profit_pct < 0) {
       insights.push({
         icon: Target,
         title: "收益最低",
-        content: `${worstHolding.fund_name} 亏损 ${Math.abs(worstHolding.profit_pct).toFixed(2)}%，是当前持仓中收益率最低的一只。`,
+        content: `${worstHolding.fund_name} 亏损 ${Math.abs(worstHolding.profit_pct).toFixed(2)}%，是收益率可计算的持仓中收益率最低的一只。`,
       });
     }
     // 估值缺失不能补零，否则部分市值会扭曲结构占比。
@@ -141,7 +142,8 @@ export default function ReviewPage() {
     );
     const valueForTypes = (types: string[]) =>
       sumNullable(types.filter((t) => typeMap[t]).map((t) => typeMap[t].value));
-    const stockValue = valueForTypes(["股票型", "ETF", "ETF联接"]);
+    // ETF/ETF联接只是交易形式，底层可能是债券/商品，不能一律算权益类。
+    const stockValue = valueForTypes(["股票型"]);
     const bondValue = valueForTypes(["债券型", "货币型"]);
     if (totalValue == null || !valuesComplete || stockValue == null || bondValue == null) {
       insights.push({
@@ -308,7 +310,7 @@ export default function ReviewPage() {
         <MetricCard
           title="浮动盈亏"
           value={totalProfit != null ? formatCurrency(totalProfit, 0) : "不可用"}
-          trend={totalProfit == null ? "neutral" : totalProfit >= 0 ? "up" : "down"}
+          trend={totalProfit == null || totalProfit === 0 ? "neutral" : totalProfit > 0 ? "up" : "down"}
           trendValue={
             totalProfit != null && totalProfitPct != null
               ? formatPercentValue(totalProfitPct)
@@ -420,11 +422,11 @@ export default function ReviewPage() {
                       <span>{item.value != null ? `占比 ${item.value}%` : "占比不可用"}</span>
                       <span
                         className={`font-medium ${
-                          item.profit == null ? "" : item.profit >= 0 ? "text-positive" : "text-negative"
+                          profitToneClass(item.profit)
                         }`}
                       >
                         {item.profit != null
-                          ? `${item.profit >= 0 ? "+" : ""}${formatCurrency(item.profit, 0)}`
+                          ? `${item.profit > 0 ? "+" : ""}${formatCurrency(item.profit, 0)}`
                           : "不可用"}
                       </span>
                     </div>
@@ -501,12 +503,12 @@ export default function ReviewPage() {
                       </td>
                       <td
                         className={`px-4 py-3 text-right tabular-nums font-medium ${
-                          profit == null ? "" : profit >= 0 ? "text-positive" : "text-negative"
+                          profitToneClass(profit)
                         }`}
                       >
                         {profit != null ? (
                           <>
-                            {profit >= 0 ? "+" : ""}{formatCurrency(profit, 0)}
+                            {profit > 0 ? "+" : ""}{formatCurrency(profit, 0)}
                             {profitPct != null && (
                               <div className="text-xs">({formatPercentValue(profitPct)})</div>
                             )}

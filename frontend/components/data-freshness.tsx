@@ -47,7 +47,7 @@ const FRESHNESS_META: Record<NavStatus, FreshnessMeta> = {
 
 /** 未识别/缺失状态一律降级为 unknown，绝不冒充 fresh。 */
 export function freshnessMeta(status: string | null | undefined): FreshnessMeta {
-  if (status && status in FRESHNESS_META) {
+  if (status && Object.hasOwn(FRESHNESS_META, status)) {
     return FRESHNESS_META[status as NavStatus];
   }
   return FRESHNESS_META.unknown;
@@ -55,7 +55,22 @@ export function freshnessMeta(status: string | null | undefined): FreshnessMeta 
 
 export function formatSnapshotAt(snapshotAt: string | null | undefined): string | null {
   if (!snapshotAt) return null;
-  return snapshotAt.slice(0, 16).replace("T", " ");
+  const parsed = new Date(snapshotAt);
+  if (Number.isNaN(parsed.getTime())) {
+    return snapshotAt.slice(0, 16).replace("T", " ");
+  }
+  // 统一按北京时间展示，避免 UTC 时间戳被截断后误标日期。
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(parsed);
+  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
 }
 
 export function DataFreshnessBadge({

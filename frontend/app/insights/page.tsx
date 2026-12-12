@@ -188,7 +188,7 @@ export default function PortfolioInsightsPage() {
             <p className="mt-1 text-xs text-muted-foreground">当前使用真实持仓、净值和快照生成，暂未接入大模型。</p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{data.review_context.map((fact) => <div key={fact.key} className="rounded-xl border border-border bg-background px-3 py-2.5"><div className="text-xs text-muted-foreground">{fact.label}</div><div className="mt-1 text-sm font-medium">{fact.value}</div></div>)}</div>
           </section>
-          <p className="mt-4 text-xs text-muted-foreground">数据说明：场外基金通常为 T-1 净值；组合区间收益率采用 Modified Dietz 法，已剔除申购、赎回现金流，指数按组合实际起止估值日对齐（两端最多向前回退 10 个自然日）；历史趋势的相邻快照资产变化仍包含申赎现金流；底层重叠仅在真实季报数据可用时判断。</p>
+          <p className="mt-4 text-xs text-muted-foreground">数据说明：场外基金通常为 T-1 净值；{markets.some((market) => market.return_method === "modified_dietz") ? "组合区间收益率采用 Modified Dietz 法，已剔除申购、赎回现金流，指数按组合实际起止估值日对齐（两端最多向前回退 10 个自然日）" : "组合区间收益率当前不可用或口径未确认，不作已剔除现金流的保证"}；历史趋势的相邻快照资产变化仍包含申赎现金流；底层重叠仅在真实季报数据可用时判断。</p>
         </>
       )}
     </div>

@@ -17,7 +17,7 @@ describe("freshnessMeta 五态", () => {
   });
 
   it("缺失或未识别状态降级为 unknown，绝不冒充 fresh", () => {
-    for (const status of [null, undefined, "", "FRESH", "live"]) {
+    for (const status of [null, undefined, "", "FRESH", "live", "constructor", "toString", "__proto__"]) {
       expect(freshnessMeta(status).key).toBe("unknown");
     }
   });
@@ -36,5 +36,11 @@ describe("formatSnapshotAt", () => {
     expect(formatSnapshotAt(null)).toBeNull();
     expect(formatSnapshotAt(undefined)).toBeNull();
     expect(formatSnapshotAt("")).toBeNull();
+  });
+});
+
+describe("formatSnapshotAt 时区", () => {
+  it("UTC 时间戳转换为北京时间", () => {
+    expect(formatSnapshotAt("2026-12-11T18:30:00Z")).toBe("2026-12-12 02:30");
   });
 });

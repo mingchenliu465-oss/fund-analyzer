@@ -196,7 +196,11 @@ export function resolvePortfolioOverviewState(input: {
   if (!data) {
     return input.isError && !input.isPending ? "error" : "loading";
   }
-  if (data.holdingCount === 0) return "empty";
+  // 持仓数为 0 但总资产为正互相矛盾（明细缺失），不能误判为空仓。
+  if (data.holdingCount === 0 && (data.totalAssets == null || data.totalAssets === 0)) {
+    return "empty";
+  }
+  if (data.holdingCount === 0) return "incomplete";
   return data.totalAssets == null ? "incomplete" : "ready";
 }
 
@@ -1181,4 +1185,29 @@ export function plainHistoryFrequencySummary(report: HistoryFrequencyReport): st
     text += "但起点数不足，只能写证据不足，不能据此下结论。";
   }
   return text;
+}
+
+// 盈亏方向：正数红、负数绿、真实零值中性（持平不冒充上涨）。
+export function profitToneClass(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || value === 0) return "";
+  return value > 0 ? "text-positive" : "text-negative";
+}
+
+// 中国基金业务日期按 Asia/Shanghai 计算，避免 UTC 日期在凌晨早一天。
+export function todayInShanghai(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+// CSV 单元格转义：引号包裹 + 公式注入防护（基金名等文本以 =+-@ 开头时
+// Excel 会当公式执行，前置单引号使其按文本处理；纯数字/百分比不改）。
+export function escapeCsvCell(value: string): string {
+  const dangerous =
+    /^[=+\-@\t\r]/.test(value) && !/^[+-]?[\d.,%]+$/.test(value.trim());
+  const text = dangerous ? `'${value}` : value;
+  return `"${text.replace(/"/g, '""')}"`;
 }
