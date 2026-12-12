@@ -28,9 +28,10 @@ import {
   getFundNavHistory,
   searchFunds,
   formatPercent,
-  escapeCsvCell,
+  todayInShanghai,
 } from "@/services/fund";
 import { buildCompareChart } from "./compare-chart";
+import { buildCompareCsv, canExportCompareCsv, normalizeSize } from "./compare-csv";
 import { MetricEvidenceDetails } from "@/components/metric-evidence";
 import {
   fundDetailEvidence,
@@ -238,29 +239,32 @@ export default function ComparePage() {
     metricRow("波动率", (d) => d.metrics?.volatility, formatPercent, false, "volatility"),
     metricRow("夏普比率", (d) => d.metrics?.sharpe, (v) => v.toFixed(2), false, "sharpe"),
     metricRow("风险等级", (d) => d.riskLevel),
-    metricRow("规模", (d) => d.size),
+    metricRow("规模", (d) => normalizeSize(d.size)),
   ];
 
+  const csvFunds = funds.map((fund) => ({
+    code: fund.code,
+    name: fund.detail?.name,
+    loading: fund.loading,
+    error: fund.error,
+    hasDetail: fund.detail != null,
+  }));
+  const canExport = canExportCompareCsv(csvFunds);
+
   const exportCsv = () => {
-    const rows = [
-      ["基金代码", ...funds.map((fund) => fund.code)],
-      ["基金名称", ...funds.map((fund) => fund.detail?.name?.trim() || "")],
-      ...comparisonRows.map((row) => [row.label, ...row.cells.map((cell) => cell.text)]),
-    ];
-    const csv = rows
-      .map((row) => row.map(escapeCsvCell).join(","))
-      .join("\r\n");
+    if (!canExport) return;
+    const csv = buildCompareCsv(
+      csvFunds,
+      comparisonRows.map((row) => ({
+        label: row.label,
+        cells: row.cells.map((cell) => cell.text),
+      })),
+    );
     const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    const now = new Date();
-    const date = [
-      now.getFullYear(),
-      String(now.getMonth() + 1).padStart(2, "0"),
-      String(now.getDate()).padStart(2, "0"),
-    ].join("-");
     link.href = url;
-    link.download = `基金对比-${date}.csv`;
+    link.download = `基金对比-${todayInShanghai()}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -442,13 +446,13 @@ export default function ComparePage() {
         >
           <div className="flex items-center justify-between gap-3 px-4 py-3">
             <h3 className="text-base font-semibold tracking-tight">指标对比</h3>
-            <Button onClick={exportCsv} variant="outline" size="sm" className="rounded-lg">
+            <Button onClick={exportCsv} disabled={!canExport} variant="outline" size="sm" className="rounded-lg">
               <Download className="mr-2 h-4 w-4" />
               导出 CSV
             </Button>
           </div>
           <p className="px-4 pb-3 text-xs text-muted-foreground">
-            各基金的指标口径与数据日期可能不同，不可直接排名；数据状态为「更新滞后」表示净值观测日期滞后（不等于快照恢复，快照会单独标注生成时间）；缺失指标显示「不可用」，导出时留空。
+            各基金的指标口径与数据日期可能不同，不可直接排名；数据状态为「更新滞后」表示净值观测日期滞后（不等于快照恢复，快照会单独标注生成时间）；缺失指标显示「不可用」，导出时留空。用 Excel 查看时请从「数据 → 从文本/CSV」导入并关闭自动类型检测，保留基金代码前导零。{!canExport && " 有基金加载中、失败或缺详情时暂不可导出，请重试或移除后再导出。"}
           </p>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
