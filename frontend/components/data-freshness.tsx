@@ -1,5 +1,9 @@
 import { Badge } from "@/components/ui/badge";
-import type { FundDetail, FundStatisticsAudit } from "@/services/fund";
+import type {
+  DataProvenanceItem,
+  FundDetail,
+  FundStatisticsAudit,
+} from "@/services/fund";
 
 // ── 数据新鲜度五态（与后端 fund_service.nav_data_status 一一对应）──
 // 前端只翻译后端状态，不按自然日差自行推断，避免周末/节假日误判。
@@ -120,8 +124,25 @@ export function DataFreshnessBadge({
 }
 
 /**
- * 基金详情页「数据说明」：来源、观测日期、口径与样本限制。
- * 只展示接口真实提供的字段；缺失就写未知，不用抓取时间冒充观测日期。
+ * 单个模块的来源披露文案：来源 / 抓取时间 / 数据截至 / 备注。
+ * 抓取时间（上游成功返回时刻）与数据截至（净值观测日/报告期）是两个
+ * 时点，必须分开写；任一缺失就写未知，不用另一个或当前时间补齐。
+ */
+export function provenanceRowText(item: DataProvenanceItem): string {
+  const fetched = formatSnapshotAt(item.fetchedAt);
+  const parts = [
+    `来源：${item.source ?? "未知"}`,
+    `抓取时间：${fetched ?? "未知"}`,
+  ];
+  if (item.asOf) parts.push(`数据截至：${item.asOf}`);
+  if (item.note) parts.push(item.note);
+  return parts.join("；");
+}
+
+/**
+ * 基金详情页「数据说明」：按模块细分来源/抓取时间/数据截至，
+ * 外加新鲜度、口径与样本限制。只展示接口真实提供的字段；
+ * 缺失就写未知，不用抓取时间冒充观测日期。
  */
 export function FundDataNotes({
   fund,
@@ -134,11 +155,20 @@ export function FundDataNotes({
 }) {
   const meta = freshnessMeta(fund.navStatus);
   const snapshot = formatSnapshotAt(fund.snapshotAt);
+  const provenance = fund.dataProvenance ?? [];
   const rows: { label: string; value: React.ReactNode }[] = [
-    {
-      label: "数据来源",
-      value: "东方财富等公开接口，经 AKShare 获取；接口可能延迟或暂时不可用。",
-    },
+    // 后端提供按模块披露时逐模块展示；旧接口无此字段才退回笼统来源。
+    ...(provenance.length > 0
+      ? provenance.map((item) => ({
+          label: item.label,
+          value: provenanceRowText(item),
+        }))
+      : [
+          {
+            label: "数据来源",
+            value: "东方财富等公开接口，经 AKShare 获取；接口可能延迟或暂时不可用。",
+          },
+        ]),
     {
       label: "净值日期",
       value: fund.navDate ?? "未知（数据源未提供观测日期）",
@@ -164,18 +194,22 @@ export function FundDataNotes({
         ? "收益、回撤与波动率按累计净值计算；场内交易价格与基金净值是两个口径，差额为折溢价。"
         : "收益、回撤与波动率按累计净值计算，避免把分红误算成亏损；单位净值见页面上方。",
     },
-    {
-      label: "持仓报告期",
-      value: fund.holdingsAsOf
-        ? `${fund.holdingsAsOf}（定期披露的前十大持仓，不代表当前持仓）`
-        : "报告期未知",
-    },
-    {
-      label: "行业报告期",
-      value: fund.sectorsAsOf
-        ? `${fund.sectorsAsOf}（定期披露，不代表当前配置）`
-        : "报告期未知",
-    },
+    ...(provenance.length > 0
+      ? []
+      : [
+          {
+            label: "持仓报告期",
+            value: fund.holdingsAsOf
+              ? `${fund.holdingsAsOf}（定期披露的前十大持仓，不代表当前持仓）`
+              : "报告期未知",
+          },
+          {
+            label: "行业报告期",
+            value: fund.sectorsAsOf
+              ? `${fund.sectorsAsOf}（定期披露，不代表当前配置）`
+              : "报告期未知",
+          },
+        ]),
     {
       label: "样本限制",
       value: statisticsAudit
@@ -197,7 +231,7 @@ export function FundDataNotes({
         {rows.map((row) => (
           <div
             key={row.label}
-            className="grid grid-cols-[7rem_1fr] gap-x-4 border-b border-border/60 px-4 py-2.5 text-sm last:border-0"
+            className="grid grid-cols-[8.5rem_1fr] gap-x-4 border-b border-border/60 px-4 py-2.5 text-sm last:border-0 sm:grid-cols-[11rem_1fr]"
           >
             <dt className="text-muted-foreground">{row.label}</dt>
             <dd className="leading-relaxed">{row.value}</dd>

@@ -24,6 +24,7 @@ import {
   plainBacktestSummary,
 } from "@/services/fund";
 import { useFundSearch } from "@/hooks/use-fund-search";
+import { FundSearchError } from "@/components/fund-search-error";
 
 /** 无正负号的百分比（波动率/最大回撤用，与引擎报告的 _pct_plain 口径一致）。 */
 function pctPlain(value: number | null | undefined): string {
@@ -60,8 +61,9 @@ export default function BacktestPage() {
   const [report, setReport] = useState<BacktestReport | null>(null);
   const [selectedCombo, setSelectedCombo] = useState(0);
 
-  // 搜索建议走全站共享 hook（失败时返回空，绝不编造候选基金）
-  const { suggestions } = useFundSearch(query);
+  // 搜索建议走全站共享 hook；失败（含 503）报错+重试，不装无匹配
+  const { suggestions, searchError, isRetryingSearch, retrySearch } =
+    useFundSearch(query);
 
   const runBacktest = async (rawCode: string) => {
     const code = rawCode.trim().toUpperCase();
@@ -142,6 +144,14 @@ export default function BacktestPage() {
               {loading ? "回测中…" : "开始回测"}
             </Button>
           </div>
+          {suggestOpen && searchError && (
+            <FundSearchError
+              message={searchError}
+              onRetry={retrySearch}
+              isRetrying={isRetryingSearch}
+              className="left-0 right-0 top-full mt-1 rounded-xl"
+            />
+          )}
           {suggestOpen && suggestions.length > 0 && (
             <div className="absolute left-0 right-0 top-full z-20 mt-1 overflow-hidden rounded-xl border border-border/60 bg-background shadow-lg">
               {suggestions.map((fund) => (

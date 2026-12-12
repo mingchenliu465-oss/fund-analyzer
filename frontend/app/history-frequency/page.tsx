@@ -13,6 +13,7 @@ import {
 } from "@/services/fund";
 import { YearlyFrequencyChart } from "@/components/yearly-frequency-chart";
 import { useFundSearch } from "@/hooks/use-fund-search";
+import { FundSearchError } from "@/components/fund-search-error";
 
 /**
  * 披露分层（只改呈现，不删改任何一条原文）：正文只留会改变决定的 3 条——
@@ -59,8 +60,9 @@ export default function HistoryFrequencyPage() {
   const [report, setReport] = useState<HistoryFrequencyReport | null>(null);
   const [showAllDisclosures, setShowAllDisclosures] = useState(false);
 
-  // 搜索建议走全站共享 hook（失败时返回空，绝不编造候选基金）
-  const { suggestions } = useFundSearch(query);
+  // 搜索建议走全站共享 hook；失败（含 503）报错+重试，不装无匹配
+  const { suggestions, searchError, isRetryingSearch, retrySearch } =
+    useFundSearch(query);
 
   const runQuery = async (rawCode: string) => {
     const code = rawCode.trim().toUpperCase();
@@ -125,6 +127,14 @@ export default function HistoryFrequencyPage() {
               {loading ? "统计中…" : "查看历史频率"}
             </Button>
           </div>
+          {suggestOpen && searchError && (
+            <FundSearchError
+              message={searchError}
+              onRetry={retrySearch}
+              isRetrying={isRetryingSearch}
+              className="left-0 right-0 top-full mt-1 rounded-xl"
+            />
+          )}
           {suggestOpen && suggestions.length > 0 && (
             <div className="absolute left-0 right-0 top-full z-20 mt-1 overflow-hidden rounded-xl border border-border/60 bg-background shadow-lg">
               {suggestions.map((fund) => (

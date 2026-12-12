@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { freshnessMeta } from "@/components/data-freshness";
+import { FundSearchError } from "@/components/fund-search-error";
 import { motion } from "framer-motion";
 import { Plus, Search, X, Download, BarChart3 } from "lucide-react";
 import Link from "next/link";
@@ -21,6 +22,7 @@ import {
   FundDetail,
   FundSummary,
   NavPoint,
+  apiErrorMessage,
   createLatestRequestGuard,
   getFundDetail,
   getFundNavHistory,
@@ -45,6 +47,9 @@ interface CompareFund {
 export default function ComparePage() {
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<FundSummary[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchRetryKey, setSearchRetryKey] = useState(0);
+  const [searchRetrying, setSearchRetrying] = useState(false);
   const [funds, setFunds] = useState<CompareFund[]>([]);
   const [addingCount, setAddingCount] = useState(0);
   const adding = addingCount > 0;
@@ -52,40 +57,39 @@ export default function ComparePage() {
   const fundIds = useRef(new Map<string, string>());
   const nextId = useRef(0);
 
-  // Search suggestions
+  // Search suggestions：失败（含后端 503）报错+重试，不装无匹配；
+  // 真实无匹配是成功返回空数组，不显示错误。
   useEffect(() => {
     const guard = suggestionGuard.current;
     const token = guard.next();
     setSuggestions([]);
+    setSearchError(null);
     if (!query.trim()) return;
     const t = setTimeout(() => {
-      // 搜索失败时不显示任何建议（不编造候选基金）。
+      setSearchRetrying(true);
       searchFunds(query)
         .then((r) => {
           if (guard.isLatest(token)) setSuggestions(r.slice(0, 6));
         })
-        .catch(() => {
-          if (guard.isLatest(token)) setSuggestions([]);
+        .catch((err: unknown) => {
+          if (!guard.isLatest(token)) return;
+          setSuggestions([]);
+          setSearchError(
+            apiErrorMessage(err, "基金搜索暂时不可用，请稍后重试")
+          );
+        })
+        .finally(() => {
+          if (guard.isLatest(token)) setSearchRetrying(false);
         });
     }, 250);
     return () => {
       clearTimeout(t);
       guard.next();
     };
-  }, [query]);
+  }, [query, searchRetryKey]);
 
-  const addFund = async (code: string) => {
-    const upper = code.trim().toUpperCase();
-    if (!upper || fundIds.current.has(upper)) return;
-
-    const id = `f${++nextId.current}`;
-    fundIds.current.set(upper, id);
-    setFunds((prev) => [...prev, { id, code: upper, detail: null, navHistory: [], loading: true, error: null }]);
-    suggestionGuard.current.next();
-    setQuery("");
-    setSuggestions([]);
+  const loadFund = async (id: string, upper: string) => {
     setAddingCount((count) => count + 1);
-
     try {
       const [detail, navHistory] = await Promise.all([
         getFundDetail(upper),
@@ -99,16 +103,43 @@ export default function ComparePage() {
         )
       );
     } catch (err) {
+      // 净值历史/详情 503 等失败如实报错（后端原话），不渲染空曲线装无数据。
       setFunds((prev) =>
         prev.map((f) =>
           f.id === id
-            ? { ...f, loading: false, error: `加载失败: ${err instanceof Error ? err.message : "未知错误"}` }
+            ? {
+                ...f,
+                loading: false,
+                error: `加载失败：${apiErrorMessage(err, "数据暂时不可用，请稍后重试")}`,
+              }
             : f
         )
       );
     } finally {
       setAddingCount((count) => count - 1);
     }
+  };
+
+  const addFund = async (code: string) => {
+    const upper = code.trim().toUpperCase();
+    if (!upper || fundIds.current.has(upper)) return;
+
+    const id = `f${++nextId.current}`;
+    fundIds.current.set(upper, id);
+    setFunds((prev) => [...prev, { id, code: upper, detail: null, navHistory: [], loading: true, error: null }]);
+    suggestionGuard.current.next();
+    setQuery("");
+    setSuggestions([]);
+    setSearchError(null);
+    await loadFund(id, upper);
+  };
+
+  const retryFund = (fund: CompareFund) => {
+    if (fund.loading) return;
+    setFunds((prev) =>
+      prev.map((f) => (f.id === fund.id ? { ...f, loading: true, error: null } : f))
+    );
+    void loadFund(fund.id, fund.code);
   };
 
   const removeFund = (id: string) => {
@@ -248,6 +279,14 @@ export default function ComparePage() {
             placeholder="输入基金代码 / 名称加入对比"
             className="h-11 rounded-2xl border-border bg-background pl-11 text-base shadow-sm placeholder:text-muted-foreground/60"
           />
+          {searchError && (
+            <FundSearchError
+              message={searchError}
+              onRetry={() => setSearchRetryKey((key) => key + 1)}
+              isRetrying={searchRetrying}
+              className="rounded-2xl"
+            />
+          )}
           {suggestions.length > 0 && (
             <div className="absolute z-20 mt-2 w-full rounded-2xl border border-border bg-background p-2 shadow-lg">
               {suggestions.map((s) => (
@@ -278,7 +317,9 @@ export default function ComparePage() {
         <div className="mb-6 rounded-2xl border border-dashed border-border bg-muted/40 p-8 text-center">
           <p className="text-sm font-medium">收益走势暂不可用</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            已添加基金没有可共用的净值观测日作同一基准（或净值历史不足），不绘制推测曲线。
+            {funds.some((f) => f.error)
+              ? "有基金数据加载失败（见下方指标对比中的错误提示），可重试后再看走势；失败不等于没有净值历史。"
+              : "已添加基金没有可共用的净值观测日作同一基准（或净值历史不足），不绘制推测曲线。"}
           </p>
         </div>
       )}
@@ -414,7 +455,18 @@ export default function ComparePage() {
                           )}
                           <div className="text-xs text-muted-foreground">{fund.code}</div>
                           {fund.loading && <div className="text-xs text-muted-foreground">加载中…</div>}
-                          {fund.error && <div className="text-negative text-xs">{fund.error}</div>}
+                          {fund.error && (
+                            <div className="text-negative text-xs">
+                              {fund.error}{" "}
+                              <button
+                                type="button"
+                                onClick={() => retryFund(fund)}
+                                className="font-medium text-accent hover:underline"
+                              >
+                                重试
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="mt-2 flex items-center justify-end gap-1">

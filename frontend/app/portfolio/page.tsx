@@ -27,6 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { TradeModal } from "@/components/trade-modal";
 import { useFundSearch } from "@/hooks/use-fund-search";
+import { FundSearchError } from "@/components/fund-search-error";
 import {
   HoldingItem,
   HoldingCreate,
@@ -67,7 +68,12 @@ export default function PortfolioPage() {
   // Form state
   const [query, setQuery] = useState("");
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const { suggestions: fundSuggestions } = useFundSearch(query, 5);
+  const {
+    suggestions: fundSuggestions,
+    searchError,
+    isRetryingSearch,
+    retrySearch,
+  } = useFundSearch(query, 5);
   const suggestions = fundSuggestions.map(({ code, name, type }) => ({ code, name, type }));
   const [form, setForm] = useState<HoldingCreate>({
     fund_code: "",
@@ -873,6 +879,14 @@ export default function PortfolioPage() {
                 placeholder="搜索基金..."
                 className="mt-1 h-10 rounded-xl"
               />
+              {showSuggestions && searchError && (
+                <FundSearchError
+                  message={searchError}
+                  onRetry={retrySearch}
+                  isRetrying={isRetryingSearch}
+                  className="mt-1 rounded-xl"
+                />
+              )}
               {showSuggestions && suggestions.length > 0 && (
                 <div className="absolute z-10 mt-1 w-full rounded-xl border border-border bg-background p-1 shadow-lg">
                   {suggestions.map((s) => (

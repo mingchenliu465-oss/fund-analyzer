@@ -2,6 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
+  COMMENTARY_SECTIONS,
+  apiErrorMessage,
+  extractApiDetail,
+  isCommentaryUnavailable,
+  isServiceUnavailableError,
   comparableIntervalLabel,
   countConclusions,
   createLatestRequestGuard,
@@ -506,5 +511,64 @@ describe("profitToneClass / todayInShanghai / escapeCsvCell", () => {
     expect(
       resolvePortfolioOverviewState({ isPending: false, isError: false, data })
     ).toBe("incomplete");
+  });
+});
+
+
+describe("503 诚实错误文案", () => {
+  const unavailable = new ApiError(
+    'API /api/funds/search?q=x returned 503: {"detail":"基金列表数据暂时不可用，请稍后重试"}',
+    503
+  );
+
+  it("识别 503 为数据暂时不可用", () => {
+    expect(isServiceUnavailableError(unavailable)).toBe(true);
+    expect(isServiceUnavailableError(new ApiError("nope", 404))).toBe(false);
+    expect(isServiceUnavailableError(new Error("boom"))).toBe(false);
+  });
+
+  it("提取后端 detail 原话，不把内部格式抛给用户", () => {
+    expect(extractApiDetail(unavailable)).toBe("基金列表数据暂时不可用，请稍后重试");
+    expect(apiErrorMessage(unavailable)).toBe("基金列表数据暂时不可用，请稍后重试");
+    expect(apiErrorMessage(unavailable)).not.toContain("API /api");
+  });
+
+  it("无 detail 时给中性兜底，超时保留超时说明", () => {
+    expect(apiErrorMessage(new ApiError("API /x returned 500: oops", 500))).toBe(
+      "数据暂时不可用，请稍后重试"
+    );
+    expect(apiErrorMessage(new Error("请求超时（30秒）: /x"))).toContain("请求超时");
+    expect(extractApiDetail(new Error("plain"))).toBeNull();
+  });
+});
+
+describe("commentary 中性展示标题", () => {
+  it("suitable_for/suggestion 只用历史风险特征/指标说明标题", () => {
+    const titles = Object.fromEntries(COMMENTARY_SECTIONS.map((s) => [s.key, s.title]));
+    expect(titles.suitable_for).toBe("历史风险特征");
+    expect(titles.suggestion).toBe("指标说明");
+    for (const { title } of COMMENTARY_SECTIONS) {
+      expect(title).not.toContain("适合");
+      expect(title).not.toContain("建议");
+    }
+  });
+
+  it("后端占位文案判定为暂时不可用", () => {
+    expect(
+      isCommentaryUnavailable({
+        performance: "未找到基金代码 000001 的数据。",
+        risk_warning: "暂无数据",
+        suitable_for: "暂无数据",
+        suggestion: "请确认基金代码是否正确。",
+      })
+    ).toBe(true);
+    expect(
+      isCommentaryUnavailable({
+        performance: "测试基金 近一年收益率 +1.00%，录得正收益。",
+        risk_warning: "最大回撤 -1.0%。",
+        suitable_for: "风险等级为「低」。",
+        suggestion: "指标说明。",
+      })
+    ).toBe(false);
   });
 });

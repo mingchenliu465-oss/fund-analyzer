@@ -23,7 +23,15 @@ from typing import Any, Callable, TypeVar
 import akshare as ak
 import pandas as pd
 
-from models.fund import FundDetail, FundMetrics, FundReturns, FundSummary, Sector, TopHolding
+from models.fund import (
+    DataProvenanceItem,
+    FundDetail,
+    FundMetrics,
+    FundReturns,
+    FundSummary,
+    Sector,
+    TopHolding,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +148,78 @@ def _get_last_good(key: str) -> Any | None:
     return entry[0] if entry else None
 
 
+# ---------------------------------------------------------------------------
+# 数据来源披露（数据透明第二步）：按缓存 key 记录每个模块的真实来源与
+# 抓取成功时刻，供详情页按模块展示。只在上游成功返回并入缓存时登记；
+# 缓存命中不刷新时间（那不是一次新抓取），失败/空结果不登记。
+# 恢复的持久化快照以快照生成时间登记。记录缺失时 fetched_at 为 None，
+# 前端显示「未知」，绝不用当前时间或净值观测日冒充抓取时间。
+# ---------------------------------------------------------------------------
+
+_PROVENANCE: dict[str, dict[str, str | None]] = {}
+_PROVENANCE_LOCK = Lock()
+
+_NAV_SOURCE = "东方财富（AKShare fund_open_fund_info_em，单位净值+累计净值）"
+_BASIC_SOURCE_EM = "东方财富（AKShare fund_individual_info_em）"
+_BASIC_SOURCE_XQ = "雪球（AKShare fund_individual_basic_info_xq，东方财富不可用时回退）"
+_HOLDINGS_SOURCE = "东方财富/天天基金定期披露（AKShare fund_portfolio_hold_em）"
+_SECTORS_SOURCE = "东方财富/天天基金定期披露（AKShare fund_portfolio_industry_allocation_em）"
+
+
+def _record_provenance(
+    key: str, source: str, fetched_at: datetime | str | None = None
+) -> None:
+    if isinstance(fetched_at, datetime):
+        fetched = fetched_at.astimezone(timezone.utc).isoformat(timespec="seconds")
+    elif fetched_at:
+        fetched = str(fetched_at)
+    else:
+        fetched = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _PROVENANCE_LOCK:
+        _PROVENANCE[key] = {"source": source, "fetched_at": fetched}
+
+
+def _provenance_item(
+    module: str,
+    label: str,
+    *,
+    cache_key: str | None = None,
+    items: Any = None,
+    default_source: str | None = None,
+    as_of: str | None = None,
+    note: str | None = None,
+    unavailable: bool = False,
+) -> DataProvenanceItem:
+    """组装一个模块的来源披露。
+
+    身份守卫：传入 items 时，只有它仍是缓存/last-good 中当前发布的那份
+    数据，才把登记的抓取时间配给它；并发刷新已替换数据时旧 items 的
+    抓取时间无法确认，宁可报未知也不张冠李戴（与 _report_as_of 同理）。
+    unavailable（本模块无数据）时来源与抓取时间一律为空，不声称取到过。
+    """
+    if unavailable:
+        return DataProvenanceItem(
+            module=module, label=label, source=None, fetched_at=None,
+            as_of=as_of, note=note,
+        )
+    record = None
+    if cache_key is not None:
+        with _PROVENANCE_LOCK:
+            record = dict(_PROVENANCE.get(cache_key) or {}) or None
+    fetched_at = record.get("fetched_at") if record else None
+    if items is not None and cache_key is not None:
+        if _get_cache(cache_key) is not items and _get_last_good(cache_key) is not items:
+            # 数据已被并发刷新替换：登记的来源/时间属于另一份数据，
+            # 一并作废，只保留调用方给的确定性来源（如净值接口固定）。
+            record = None
+            fetched_at = None
+    source = (record or {}).get("source") or default_source
+    return DataProvenanceItem(
+        module=module, label=label, source=source, fetched_at=fetched_at,
+        as_of=as_of, note=note,
+    )
+
+
 def _clean_lookup_key(value: Any) -> str:
     return str(value).strip() if pd.notna(value) else ""
 
@@ -249,6 +329,14 @@ def restore_persisted_snapshots() -> None:
                 items = [cls.model_validate(d) for d in raw_items]
                 if items:
                     _set_last_good(key, items)
+                    # 抓取时间以快照生成时间为准；旧契约无时间时不登记，
+                    # 前端显示未知，不用恢复时刻冒充抓取时刻。
+                    if updated_at:
+                        _record_provenance(
+                            key,
+                            _HOLDINGS_SOURCE if is_holdings else _SECTORS_SOURCE,
+                            fetched_at=str(updated_at),
+                        )
                     code = key.split(":", 1)[1]
                     label = as_of or (
                         f"快照生成于 {str(updated_at)[:10]}" if updated_at else None
@@ -1027,6 +1115,7 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         with _NAV_PUBLISH_LOCK:
             _record_nav_fetch(code, "ok")
             _set_cache(cache_key, df, ttl=3600)
+            _record_provenance(cache_key, _NAV_SOURCE)
         return df
     except Exception as exc:
         logger.warning("nav history fetch failed for %s: %s", code, exc)
@@ -1240,6 +1329,7 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
     except Exception:
         info = {}
     if info:
+        _record_provenance(cache_key, _BASIC_SOURCE_EM)
         return _cache_mapping_result(cache_key, info)
 
     # 方案2: 雪球数据源（备用）
@@ -1253,6 +1343,8 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
     except Exception:
         info = {}
 
+    if info:
+        _record_provenance(cache_key, _BASIC_SOURCE_XQ)
     return _cache_mapping_result(cache_key, info)
 
 
@@ -1458,6 +1550,7 @@ def _cache_nonempty_report(
     as_of_map: dict[str, str | None] | None = None,
     code: str | None = None,
     captured_at: datetime | None = None,
+    source: str | None = None,
 ) -> None:
     with _REPORT_PUBLISH_LOCK:
         _set_last_good(cache_key, items)
@@ -1465,6 +1558,8 @@ def _cache_nonempty_report(
         _CACHE.pop(f"{cache_key}:empty_backoff", None)
         if as_of_map is not None and code is not None:
             as_of_map[code] = as_of
+    if source:
+        _record_provenance(cache_key, source)
     # 快照同时保存报告期，重启恢复后仍能披露数据所属时点。
     _persist_snapshot(
         cache_key,
@@ -1530,7 +1625,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
         if not holdings:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_quarter)
-        _cache_nonempty_report(cache_key, holdings, as_of, _HOLDINGS_AS_OF, code, captured_at)
+        _cache_nonempty_report(cache_key, holdings, as_of, _HOLDINGS_AS_OF, code, captured_at, source=_HOLDINGS_SOURCE)
         return holdings
     except Exception as exc:
         logger.warning("Real holdings fetch failed for %s: %s", code, exc)
@@ -1634,7 +1729,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         if not sectors:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_period)
-        _cache_nonempty_report(cache_key, sectors, as_of, _SECTORS_AS_OF, code, captured_at)
+        _cache_nonempty_report(cache_key, sectors, as_of, _SECTORS_AS_OF, code, captured_at, source=_SECTORS_SOURCE)
         return sectors
     except Exception as exc:
         logger.warning("Real sectors fetch failed for %s: %s", code, exc)
@@ -1948,6 +2043,85 @@ def get_by_code(code: str) -> FundDetail:
     except (ValueError, TypeError):
         rating = None
 
+    holdings_as_of = _report_as_of(
+        f"holdings:{upper}", holdings_raw, _HOLDINGS_AS_OF, upper
+    )
+    sectors_as_of = _report_as_of(
+        f"sectors:{upper}", sectors_raw, _SECTORS_AS_OF, upper
+    )
+    # 数据透明第二步：按模块披露来源/抓取时间/数据截至。名录出处随
+    # FundRoster 本身传递；其余模块读抓取成功时登记的记录（身份守卫
+    # 见 _provenance_item）。无数据的模块如实标不可用，不声称来源。
+    roster_source = None
+    roster_fetched_at = None
+    roster_note = None
+    if isinstance(funds, FundRoster) and funds.source in ("live", "disk"):
+        roster_source = (
+            "东方财富基金名录（AKShare fund_name_em）"
+            if funds.source == "live"
+            else "落盘名录快照（上次成功拉取的东方财富 fund_name_em）"
+        )
+        if funds.as_of is not None:
+            roster_fetched_at = datetime.fromtimestamp(
+                funds.as_of, tz=timezone.utc
+            ).isoformat(timespec="seconds")
+        if funds.source == "disk":
+            roster_note = "实时名录不可用时使用的旧快照，名称/类型可能不是最新。"
+    data_provenance = [
+        DataProvenanceItem(
+            module="roster",
+            label="基金名录（名称/类型）",
+            source=roster_source,
+            fetched_at=roster_fetched_at,
+            note=roster_note,
+        ),
+        _provenance_item(
+            "basic",
+            "基本信息（规模/成立/经理）",
+            cache_key=f"basic:{upper}",
+            items=basic_info or None,
+            unavailable=not basic_info,
+            note=None if basic_info else "基本信息暂未取到，规模/成立/经理显示为暂无。",
+        ),
+        _provenance_item(
+            "nav",
+            "净值与收益/风险指标",
+            cache_key=f"nav:{upper}",
+            items=nav_df,
+            default_source=_NAV_SOURCE,
+            as_of=nav_as_of,
+            note="收益、回撤与波动率按累计净值计算；数据截至为净值观测日，不是抓取时间。",
+        ),
+        _provenance_item(
+            "holdings",
+            "前十大持仓",
+            cache_key=f"holdings:{upper}",
+            items=holdings_raw or None,
+            default_source=_HOLDINGS_SOURCE,
+            as_of=holdings_as_of,
+            unavailable=not holdings_raw,
+            note=(
+                "定期披露的前十大持仓，不代表当前持仓。"
+                if holdings_raw
+                else "持仓数据暂未取到。"
+            ),
+        ),
+        _provenance_item(
+            "sectors",
+            "行业分布",
+            cache_key=f"sectors:{upper}",
+            items=sectors_raw or None,
+            default_source=_SECTORS_SOURCE,
+            as_of=sectors_as_of,
+            unavailable=not sectors_raw,
+            note=(
+                "定期披露的行业配置，不代表当前配置。"
+                if sectors_raw
+                else "行业分布数据暂未取到。"
+            ),
+        ),
+    ]
+
     return FundDetail(
         code=upper,
         name=name,
@@ -1974,8 +2148,9 @@ def get_by_code(code: str) -> FundDetail:
         # 投资风格需要真实持仓风格 / RBSA 等数据才能判定。当前不可得：
         # 一律 None，绝不由基金类型猜一个标签（原文案来自 _style_for_type）。
         investment_style=None,
-        holdings_as_of=_report_as_of(f"holdings:{upper}", holdings_raw, _HOLDINGS_AS_OF, upper),
-        sectors_as_of=_report_as_of(f"sectors:{upper}", sectors_raw, _SECTORS_AS_OF, upper),
+        holdings_as_of=holdings_as_of,
+        sectors_as_of=sectors_as_of,
+        data_provenance=data_provenance,
     )
 
 

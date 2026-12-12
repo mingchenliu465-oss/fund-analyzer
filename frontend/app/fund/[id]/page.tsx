@@ -32,13 +32,17 @@ import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
 import { DataFreshnessBadge, FundDataNotes } from "@/components/data-freshness";
+import { FundSearchError } from "@/components/fund-search-error";
+import { FundCommentarySection } from "@/components/fund-commentary";
 import {
   FUND_DETAIL_MAX_RETRIES,
+  apiErrorMessage,
   comparableIntervalLabel,
   formatPercent,
   formatRatio,
   fundDetailRetryDelay,
   type FundPerformance,
+  getFundCommentary,
   getFundDetail,
   getFundDrawdownHistory,
   getFundKlineHistory,
@@ -89,7 +93,12 @@ export default function FundDetailPage() {
   const [period, setPeriod] = useState<NavPeriod>("日K");
   const [chartRange, setChartRange] = useState<ChartRange>("1Y");
   const [query, setQuery] = useState("");
-  const { suggestions: fundSuggestions } = useFundSearch(query, 6);
+  const {
+    suggestions: fundSuggestions,
+    searchError,
+    isRetryingSearch,
+    retrySearch,
+  } = useFundSearch(query, 6);
   const suggestions = fundSuggestions.map(({ code: suggestionCode, name }) => ({
     code: suggestionCode,
     name,
@@ -124,7 +133,13 @@ export default function FundDetailPage() {
   const isLof = exchangeTraded && fund?.type !== "ETF";
 
   // ── React Query: K 线/净值走势数据（按 code + period 缓存，range 为纯视图状态）──
-  const { data: klineData = [], isFetching: klineFetching, isError: klineError } = useQuery({
+  const {
+    data: klineData = [],
+    isFetching: klineFetching,
+    isError: klineError,
+    error: klineErrorObj,
+    refetch: refetchKline,
+  } = useQuery({
     queryKey: ["kline", code, period],
     queryFn: () => getFundKlineHistory(code, period),
     enabled: !!fund && fund.code === code,
@@ -136,7 +151,13 @@ export default function FundDetailPage() {
   // 场外基金没有场内行情、永远拿不到 K 线：走势图改用净值历史画折线，
   // 数据走 /nav-history（按 chartRange 取点）。此前页面只查 K 线，场外
   // 基金这块必然恒空，与卡片文案承诺的“净值折线”不符。
-  const { data: navData = [], isFetching: navFetching, isError: navError } = useQuery({
+  const {
+    data: navData = [],
+    isFetching: navFetching,
+    isError: navError,
+    error: navErrorObj,
+    refetch: refetchNav,
+  } = useQuery({
     queryKey: ["nav-history", code, chartRange],
     queryFn: () => getFundNavHistory(code, chartRange),
     enabled: !!fund && fund.code === code && !exchangeTraded,
@@ -160,6 +181,8 @@ export default function FundDetailPage() {
       }));
   const chartFetching = exchangeTraded ? klineFetching : navFetching;
   const chartError = exchangeTraded ? klineError : navError;
+  const chartErrorObj = exchangeTraded ? klineErrorObj : navErrorObj;
+  const refetchChart = exchangeTraded ? refetchKline : refetchNav;
 
   // ── React Query: 回撤数据（按 code + period 缓存，进入页面自动加载）──
   const {
@@ -192,6 +215,15 @@ export default function FundDetailPage() {
     queryFn: () => getFundPerformance(code),
     enabled: !!code,
     staleTime: 30 * 60 * 1000,
+    retry: 0,
+  });
+
+  // 历史指标说明（commentary）：中性标题展示，失败报错+重试。
+  const commentaryQuery = useQuery({
+    queryKey: ["fundCommentary", code],
+    queryFn: () => getFundCommentary(code),
+    enabled: !!fund && fund.code === code,
+    staleTime: 5 * 60 * 1000,
     retry: 0,
   });
 
@@ -341,6 +373,13 @@ export default function FundDetailPage() {
               className="h-10 rounded-none border-0 border-b border-border bg-transparent pl-6 text-sm shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0"
             />
           </div>
+          {searchError && (
+            <FundSearchError
+              message={searchError}
+              onRetry={retrySearch}
+              isRetrying={isRetryingSearch}
+            />
+          )}
           {suggestions.length > 0 && (
             <div className="absolute z-20 mt-2 w-full border border-border bg-background p-1 shadow-lg">
               {suggestions.map((s) => (
@@ -464,6 +503,14 @@ export default function FundDetailPage() {
         </div>
       </section>
 
+      <FundCommentarySection
+        commentary={commentaryQuery.data}
+        isLoading={commentaryQuery.isPending}
+        isError={commentaryQuery.isError}
+        isFetching={commentaryQuery.isFetching}
+        onRetry={() => void commentaryQuery.refetch()}
+      />
+
       {/* 行情条：关键数字排成一行账目 */}
       <section className="mt-8 grid grid-cols-2 gap-px border border-border bg-border sm:grid-cols-4 lg:grid-cols-8">
         <QuoteCell label="日收益" value={formatPercent(fund.returns.daily)} tone={returnTone(fund.returns.daily)} note={fund.returns.daily == null ? "数据不足" : undefined} />
@@ -565,7 +612,25 @@ export default function FundDetailPage() {
         </div>
 
         <div className="mt-3 h-[340px] w-full">
-          {chartData.length > 0 ? (
+          {chartError ? (
+            <div
+              role="alert"
+              className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground"
+            >
+              <p>
+                {exchangeTraded ? "行情数据暂时不可用" : "净值历史暂时不可用"}：
+                {apiErrorMessage(chartErrorObj, "请稍后重试")}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refetchChart()}
+                disabled={chartFetching}
+                className="font-medium text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {chartFetching ? "重试中…" : "重试"}
+              </button>
+            </div>
+          ) : chartData.length > 0 ? (
             <KLineChart
               key={exchangeTraded ? `${code}-${period}` : `${code}-nav-${chartRange}`}
               data={chartData}
@@ -577,7 +642,11 @@ export default function FundDetailPage() {
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              {chartError ? "数据暂时不可用，请重新加载。" : "暂无真实数据。"}
+              {chartFetching
+                ? "加载中…"
+                : exchangeTraded
+                  ? "暂无行情数据。"
+                  : "所选周期内暂无净值观测点。"}
             </div>
           )}
         </div>

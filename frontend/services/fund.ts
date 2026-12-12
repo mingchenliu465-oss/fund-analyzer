@@ -71,6 +71,18 @@ export interface TopHolding {
   assetType?: "股票" | "债券" | "基金" | "其他";
 }
 
+/** 详情页单个数据模块的来源披露（后端 dataProvenance）。null 一律显示未知，不补齐。 */
+export interface DataProvenanceItem {
+  module: string;
+  label: string;
+  source: string | null;
+  /** 上游抓取成功时刻（ISO）；不是净值观测日，也不是页面打开时间。 */
+  fetchedAt: string | null;
+  /** 数据本身的截至时点（净值观测日/报告期）。 */
+  asOf: string | null;
+  note: string | null;
+}
+
 export interface FundDetail extends FundSummary {
   inceptionDate: string;
   returns: FundReturns;
@@ -86,6 +98,7 @@ export interface FundDetail extends FundSummary {
   investmentStyle: string | null;
   holdingsAsOf?: string | null;
   sectorsAsOf?: string | null;
+  dataProvenance?: DataProvenanceItem[];
 }
 
 export interface NavPoint {
@@ -481,6 +494,42 @@ export class ApiError extends Error {
   }
 }
 
+/** 后端诚实 503：上游故障/数据暂时不可用，绝不能渲染成空列表或「无匹配」。 */
+export function isServiceUnavailableError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 503;
+}
+
+/** fetchJson 的错误消息内嵌后端 {"detail": ...} 原文，提取出来给用户看原话。 */
+export function extractApiDetail(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  const match = err.message.match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[0]) as { detail?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
+  } catch {
+    // 不是 JSON 就没有可提取的后端原话
+  }
+  return null;
+}
+
+/**
+ * 面向用户的错误文案：优先后端 detail 原话（如 503 的「基金列表数据暂时
+ * 不可用，请稍后重试」）；超时保留超时说明；其余一律给中性兜底，
+ * 不把 "API /path returned 503: {...}" 这种内部格式抛给用户。
+ */
+export function apiErrorMessage(
+  error: unknown,
+  fallback = "数据暂时不可用，请稍后重试"
+): string {
+  const detail = extractApiDetail(error);
+  if (detail) return detail;
+  if (error instanceof Error && error.message.startsWith("请求超时")) {
+    return error.message;
+  }
+  return fallback;
+}
+
 // ── 基金详情请求的失败分类与重试策略 ──
 //
 // 后端冷启动/超时/5xx/网络中断都只是暂时性失败，不能当成"基金不存在"。
@@ -650,6 +699,42 @@ export async function getFundPerformance(
 }
 
 // ---------------------------------------------------------------------------
+// 历史指标说明（commentary）：后端基于真实指标的规则化文字，只陈述历史
+// 事实。字段名 suitable_for / suggestion 为接口兼容保留，展示标题必须用
+// 中性的「历史风险特征」/「指标说明」，不得按字段名直译成适合人群/建议。
+// ---------------------------------------------------------------------------
+
+export interface FundCommentary {
+  performance: string;
+  risk_warning: string;
+  suitable_for: string;
+  suggestion: string;
+}
+
+export const COMMENTARY_SECTIONS: {
+  key: keyof FundCommentary;
+  title: string;
+}[] = [
+  { key: "performance", title: "历史收益特征" },
+  { key: "risk_warning", title: "回撤与波动" },
+  { key: "suitable_for", title: "历史风险特征" },
+  { key: "suggestion", title: "指标说明" },
+];
+
+/** 后端取不到详情时返回占位文案；详情页已加载成功时这属于暂时不可用，不是「未找到」。 */
+export function isCommentaryUnavailable(commentary: FundCommentary): boolean {
+  return commentary.performance.startsWith("未找到基金代码");
+}
+
+export async function getFundCommentary(code: string): Promise<FundCommentary> {
+  return fetchJson<FundCommentary>(
+    `/api/analysis/ai/${encodeURIComponent(code.trim().toUpperCase())}`,
+    undefined,
+    DETAIL_TIMEOUT_MS
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 诚实回测（字段与后端 services/backtest_service.py 的报告 dict 逐一对齐，
 // 键名即线上格式，不做改名映射，避免口径在转换中漂移）
 // ---------------------------------------------------------------------------
@@ -737,23 +822,6 @@ export function plainBacktestSummary(counts: Record<string, number>, total: numb
   return base;
 }
 
-/** fetchJson 的错误消息内嵌后端 {"detail": ...} 原文，提取出来给用户看原话。 */
-function extractApiDetail(err: unknown): string {
-  if (err instanceof Error) {
-    const match = err.message.match(/\{[\s\S]*\}/);
-    if (match) {
-      try {
-        const parsed = JSON.parse(match[0]) as { detail?: unknown };
-        if (typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
-      } catch {
-        // 不是 JSON 就落回原始消息
-      }
-    }
-    return err.message;
-  }
-  return "请求失败，请稍后重试";
-}
-
 export async function getBacktestReport(code: string): Promise<BacktestReport> {
   try {
     // 全程历史净值冷拉取 + 6 组合计算可能较慢，给足超时，不用默认 30 秒。
@@ -763,7 +831,7 @@ export async function getBacktestReport(code: string): Promise<BacktestReport> {
       120000
     );
   } catch (err) {
-    throw new Error(extractApiDetail(err));
+    throw new Error(apiErrorMessage(err, "请求失败，请稍后重试"));
   }
 }
 

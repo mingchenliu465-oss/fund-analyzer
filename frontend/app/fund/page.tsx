@@ -7,13 +7,22 @@ import { BarChart3, RotateCcw, Scale, Search, TrendingDown, TrendingUp } from "l
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { FundSummary, createLatestRequestGuard, formatCurrency, formatPercent, getAllFunds } from "@/services/fund";
+import {
+  FundSummary,
+  apiErrorMessage,
+  createLatestRequestGuard,
+  formatCurrency,
+  formatPercent,
+  getAllFunds,
+} from "@/services/fund";
 
 export default function FundListPage() {
   const [funds, setFunds] = useState<FundSummary[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
+  // 失败文案（含后端 503 原话）；与「无匹配」严格区分，失败时不渲染空列表。
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const requests = useRef(createLatestRequestGuard());
 
   useEffect(() => {
@@ -26,12 +35,14 @@ export default function FundListPage() {
         .then((rows) => {
           if (!guard.isLatest(token)) return;
           setFunds(rows);
-          setFailed(false);
+          setErrorMessage(null);
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (!guard.isLatest(token)) return;
           setFunds([]);
-          setFailed(true);
+          setErrorMessage(
+            apiErrorMessage(err, "基金列表数据暂时不可用，请稍后重试")
+          );
         })
         .finally(() => {
           if (guard.isLatest(token)) setLoading(false);
@@ -41,7 +52,7 @@ export default function FundListPage() {
       clearTimeout(timer);
       guard.next();
     };
-  }, [query]);
+  }, [query, reloadKey]);
 
   const filteredFunds = useMemo(() => {
     // 真实模式下后端已按 query 过滤，本地仅做兜底
@@ -99,6 +110,21 @@ export default function FundListPage() {
         transition={{ duration: 0.6, delay: 0.1, ease: [0.23, 1, 0.32, 1] }}
         className="rounded-2xl border border-border bg-background p-2"
       >
+        {errorMessage && !loading ? (
+          <div role="alert" className="px-4 py-10 text-center">
+            <p className="text-sm font-medium">基金列表暂时不可用</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {errorMessage}（这不是「没有基金」，请稍后重试。）
+            </p>
+            <Button
+              variant="outline"
+              onClick={() => setReloadKey((key) => key + 1)}
+              className="mt-4 h-10 rounded-2xl px-5"
+            >
+              重试
+            </Button>
+          </div>
+        ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -200,8 +226,8 @@ export default function FundListPage() {
                   <td colSpan={10} className="px-3 py-8 text-center text-muted-foreground">
                     {loading
                       ? "正在加载真实数据…"
-                      : failed
-                        ? "数据暂时不可用，请重新加载。"
+                      : query.trim()
+                        ? "未找到匹配的基金。"
                         : "暂无真实数据。"}
                   </td>
                 </tr>
@@ -209,6 +235,7 @@ export default function FundListPage() {
             </tbody>
           </table>
         </div>
+        )}
       </motion.div>
     </div>
   );

@@ -74,6 +74,25 @@ class TopHolding(BaseModel):
     asset_type: str | None = Field(default=None, alias="assetType")
 
 
+class DataProvenanceItem(BaseModel):
+    """详情页单个数据模块的来源披露。
+
+    source/fetched_at/as_of 只填后端真实记录的值：抓取时间是上游接口
+    成功返回并入缓存的时刻（不是净值观测日，也不是页面打开时间）；
+    记录缺失（旧快照恢复、并发替换后无法确认配对）时为 None，
+    前端须显示「未知」，不得用当前时间补齐。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    module: str
+    label: str
+    source: str | None = None
+    fetched_at: str | None = Field(default=None, alias="fetchedAt")
+    as_of: str | None = Field(default=None, alias="asOf")
+    note: str | None = None
+
+
 class FundDetail(FundSummary):
     """基金详情，继承 FundSummary 并扩展。"""
 
@@ -90,3 +109,7 @@ class FundDetail(FundSummary):
     investment_style: str | None = Field(default=None, alias="investmentStyle")
     holdings_as_of: str | None = Field(default=None, alias="holdingsAsOf")
     sectors_as_of: str | None = Field(default=None, alias="sectorsAsOf")
+    # 按模块细分的数据来源/抓取时间/数据截至（数据透明第二步）。
+    data_provenance: list[DataProvenanceItem] = Field(
+        default_factory=list, alias="dataProvenance"
+    )

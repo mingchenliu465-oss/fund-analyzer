@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatSnapshotAt, freshnessMeta } from "./data-freshness";
+import { formatSnapshotAt, freshnessMeta, provenanceRowText } from "./data-freshness";
 
 describe("freshnessMeta 五态", () => {
   it.each([
@@ -42,5 +42,37 @@ describe("formatSnapshotAt", () => {
 describe("formatSnapshotAt 时区", () => {
   it("UTC 时间戳转换为北京时间", () => {
     expect(formatSnapshotAt("2026-12-11T18:30:00Z")).toBe("2026-12-12 02:30");
+  });
+});
+
+
+describe("provenanceRowText 按模块来源披露", () => {
+  it("来源/抓取时间/数据截至分开写，抓取时间转北京时间", () => {
+    const text = provenanceRowText({
+      module: "nav",
+      label: "净值与收益/风险指标",
+      source: "东方财富（AKShare fund_open_fund_info_em，单位净值+累计净值）",
+      fetchedAt: "2026-12-12T06:30:00Z",
+      asOf: "2026-12-11",
+      note: "收益按累计净值计算。",
+    });
+    expect(text).toContain("来源：东方财富");
+    expect(text).toContain("抓取时间：2026-12-12 14:30");
+    expect(text).toContain("数据截至：2026-12-11");
+    expect(text).toContain("收益按累计净值计算。");
+  });
+
+  it("缺失来源/抓取时间写未知，不用数据截至或当前时间补齐", () => {
+    const text = provenanceRowText({
+      module: "holdings",
+      label: "前十大持仓",
+      source: null,
+      fetchedAt: null,
+      asOf: "2026年2季度股票投资明细",
+      note: "持仓数据暂未取到。",
+    });
+    expect(text).toContain("来源：未知");
+    expect(text).toContain("抓取时间：未知");
+    expect(text).toContain("数据截至：2026年2季度股票投资明细");
   });
 });

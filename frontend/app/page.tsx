@@ -21,6 +21,7 @@ import { PortfolioOverview } from "@/components/portfolio-overview";
 import { FundRankings } from "@/components/fund-rankings";
 import { RecentWatched } from "@/components/recent-watched";
 import { useFundSearch } from "@/hooks/use-fund-search";
+import { FundSearchError } from "@/components/fund-search-error";
 import {
   MarketStatus,
   PortfolioOverview as PortfolioOverviewData,
@@ -150,7 +151,8 @@ function RefreshNotice({
 
 export default function HomePage() {
   const [query, setQuery] = useState("");
-  const { suggestions } = useFundSearch(query, 6);
+  const { suggestions, searchError, isRetryingSearch, retrySearch } =
+    useFundSearch(query, 6);
 
   // ── React Query: 数据请求自动缓存、去重、后台更新 ──
 
@@ -274,6 +276,13 @@ export default function HomePage() {
               className="h-11 rounded-none border-0 border-b border-border bg-transparent pl-6 text-base shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0"
             />
           </div>
+          {searchError && (
+            <FundSearchError
+              message={searchError}
+              onRetry={retrySearch}
+              isRetrying={isRetryingSearch}
+            />
+          )}
           {suggestions.length > 0 && (
             <div className="absolute z-20 mt-2 w-full border border-border bg-background p-1 shadow-lg">
               {suggestions.map((fund) => (
