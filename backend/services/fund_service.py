@@ -504,7 +504,8 @@ def nav_data_status(observation: Any, today: "date | None" = None) -> str:
         stale       数据存在，但明显早于最近交易日
         inactive    长期没有新净值（>= 250 个交易日），判定为已终止候选
         unavailable 没有任何可靠观测值
-        unknown     有观测值，但交易日历不可用，无法判定 —— 不得当作 fresh
+        unknown     有观测值，但交易日历不可用/覆盖已过期，无法判定
+                    —— 不得当作 fresh
     """
     observed = _to_date(observation)
     if observed is None:
@@ -514,6 +515,17 @@ def nav_data_status(observation: Any, today: "date | None" = None) -> str:
     if behind is None:
         return NAV_STATUS_UNKNOWN
     if behind <= _NAV_STALE_TOLERANCE_TRADING_DAYS:
+        # 日历覆盖过期（最后一天早于今天）时，behind 只是相对日历
+        # 末尾的下界：观测日贴着日历末尾也可能已是数周前的旧净值，
+        # 不能证明 fresh。stale/inactive 是下界判定，不受影响。
+        # 日历源只给交易日列表、无覆盖截止元数据，无法区分"覆盖到
+        # 年末周日、最后交易日是周五"与"已过期两天"——年末周末短暂
+        # unknown 是诚实降级，好过把旧净值冒充 fresh。
+        # 未来日期的观测同样不能当作当前净值。
+        reference = today or datetime.now().date()
+        days = _trade_calendar()
+        if observed > reference or not days or days[-1] < reference:
+            return NAV_STATUS_UNKNOWN
         return NAV_STATUS_FRESH
     if behind >= _NAV_INACTIVE_TRADING_DAYS:
         return NAV_STATUS_INACTIVE

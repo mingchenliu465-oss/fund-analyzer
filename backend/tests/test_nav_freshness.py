@@ -319,3 +319,27 @@ def test_real_trade_calendar_drives_freshness_end_to_end():
     assert len(earlier) >= 3
     three_back = earlier[-3]
     assert fund_service.nav_data_status(three_back) == fund_service.NAV_STATUS_STALE
+
+
+# ---------------------------------------------------------------------------
+# Case H：交易日历覆盖过期 —— 旧净值不得判 fresh
+# ---------------------------------------------------------------------------
+
+def test_case_h_expired_calendar_coverage_never_fresh():
+    """日历只覆盖到 2026-09-18、今天已是 2026-10-19：贴着日历末尾的
+    观测日实际已旧一个月，只能 unknown；stale/inactive 下界判定保留。"""
+    expired = _synthetic_calendar(date(2019, 1, 1), FRIDAY)
+    later = date(2026, 10, 19)
+    with patch.object(fund_service, "_trade_calendar", return_value=expired):
+        assert fund_service.nav_data_status(FRIDAY, today=later) == fund_service.NAV_STATUS_UNKNOWN
+        assert fund_service.is_current_nav(FRIDAY, today=later) is False
+        assert fund_service.nav_data_status(date(2026, 9, 15), today=later) == fund_service.NAV_STATUS_STALE
+        assert fund_service.nav_data_status(date(2020, 12, 31), today=later) == fund_service.NAV_STATUS_INACTIVE
+        # 覆盖期内仍正常判 fresh（对照组）。
+        assert fund_service.nav_data_status(FRIDAY, today=FRIDAY) == fund_service.NAV_STATUS_FRESH
+
+
+def test_case_h_future_observation_is_not_fresh(calendar):
+    assert fund_service.nav_data_status(
+        date(2026, 9, 21), today=FRIDAY
+    ) == fund_service.NAV_STATUS_UNKNOWN
