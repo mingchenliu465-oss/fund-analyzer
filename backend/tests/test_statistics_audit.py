@@ -91,3 +91,23 @@ def test_audit_is_reproducible_and_reports_insufficient_history():
     assert short.status == "available"
     assert short.volatility_ci is None
     assert any("少于 20" in note for note in short.notes)
+
+
+def test_audit_excludes_future_and_non_finite_nav():
+    """未来日与 inf 累计净值不得进入观测/收益样本，状态须标 review。"""
+    cumulative = list(np.linspace(1.0, 1.29, 30))
+    cumulative[15] = float("inf")
+    frame = _nav_frame(cumulative)
+    future = frame.iloc[[-1]].copy()
+    future["净值日期"] = pd.Timestamp.now().normalize() + pd.Timedelta(days=5)
+    future["累计净值"] = 9.99
+    frame = pd.concat([frame, future], ignore_index=True)
+    with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
+        result = analysis_service.statistics_audit("000001")
+    assert result.observations == 30
+    assert result.data_end <= pd.Timestamp.now().strftime("%Y-%m-%d")
+    assert result.non_positive_navs == 1
+    assert result.status == "review"
+    # inf 行剔除后其两侧收益不计：29 个相邻收益中跨 inf 的 2 个不成立，
+    # 剔除后相邻两行间隔为 2 个工作日仍计 1 个，故 28。
+    assert result.valid_returns == 28

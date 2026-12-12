@@ -110,8 +110,11 @@ def statistics_audit(
     frame = raw.copy()
     frame["净值日期"] = pd.to_datetime(frame["净值日期"], errors="coerce")
     frame = frame.dropna(subset=["净值日期"])
-    cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=period_to_days(period))
-    frame = frame[frame["净值日期"] >= cutoff].copy()
+    today = pd.Timestamp.now().normalize()
+    cutoff = today - pd.Timedelta(days=period_to_days(period))
+    # 未来日期不是真实观测（与 overview/research 的 as_of 上界一致），
+    # 不得进入 data_end 与收益样本。
+    frame = frame[(frame["净值日期"] >= cutoff) & (frame["净值日期"] < today + pd.Timedelta(days=1))].copy()
     if frame.empty:
         return FundStatisticsAudit(
             code=upper, period=period.value, status="unavailable", observations=0,
@@ -122,9 +125,10 @@ def statistics_audit(
 
     basis = pd.to_numeric(fund_service.total_return_series(frame), errors="coerce")
     duplicate_dates = int(frame["净值日期"].duplicated().sum())
-    non_positive_navs = int((basis <= 0).sum())
+    # inf 同样是无效净值：只查 <=0 会让 inf 进入收益样本并把状态报成 available。
+    non_positive_navs = int((basis.isna() | (basis <= 0) | ~np.isfinite(basis)).sum())
     usable = frame.assign(_basis=basis)
-    usable = usable[usable["_basis"].notna() & (usable["_basis"] > 0)]
+    usable = usable[usable["_basis"].notna() & (usable["_basis"] > 0) & np.isfinite(usable["_basis"])]
     usable = usable.sort_values("净值日期").drop_duplicates("净值日期", keep="last")
     # 周末间隔 3 天、短假 4 天；更长的间隔（长假或数据缺失）产生的
     # 是多日累计收益，不能当作单日收益计入波动率，排除并标记断点。
