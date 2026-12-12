@@ -224,3 +224,31 @@ def test_ai_endpoint_returns_200_for_short_history_fund():
 
     assert response.status_code == 200
     assert "历史数据不足一年" in response.json()["performance"]
+
+
+@pytest.mark.parametrize(
+    "one_year_return,sharpe,risk_level",
+    [
+        (0.35, 1.2, "高"),      # 大涨
+        (0.03, 0.2, "中"),      # 小涨
+        (-0.25, -0.8, "高"),    # 大跌
+        (None, None, None),     # 数据不足
+    ],
+)
+def test_commentary_body_has_no_buy_sell_advice(one_year_return, sharpe, risk_level):
+    """commentary 正文契约：各生成分支只陈述历史指标，
+    不得出现买卖/加减仓/适合人群等行动建议（前端直接渲染正文）。"""
+    detail = build_detail(
+        one_year_return=one_year_return, sharpe=sharpe, risk_level=risk_level,
+    )
+    with patch.object(fund_service, "get_by_code", return_value=detail):
+        result = analysis_service.commentary("000001")
+    body = " ".join([
+        result.performance, result.risk_warning,
+        result.suitable_for, result.suggestion,
+    ])
+    for forbidden in (
+        "买入", "卖出", "加仓", "减仓", "清仓", "建仓", "定投",
+        "观望", "适合", "建议持有", "值得投资", "抄底", "止损", "止盈",
+    ):
+        assert forbidden not in body, f"{forbidden} 出现在 commentary 正文：{body}"

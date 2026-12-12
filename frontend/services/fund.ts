@@ -1421,7 +1421,12 @@ export function todayInShanghai(now: Date = new Date()): string {
 // Excel 会当公式执行，前置单引号使其按文本处理；纯数字/百分比不改）。
 export function escapeCsvCell(value: string): string {
   const dangerous =
-    /^\s*[=+\-@|%]/.test(value) && !/^[+-]?[\d.,%]+$/.test(value.trim());
+    // 制表符/回车/换行开头本身即危险前缀（表格软件可能据此
+    // 重新分列/解析公式），不能只当前导空白处理；数字豁免用
+    // 严格格式，+1%%、-1.2.3 这类非规范数字不豁免。
+    /^[\t\r\n]/.test(value) ||
+    (/^\s*[=+\-@|%]/.test(value) &&
+      !/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?%?$/.test(value.trim()));
   const text = dangerous ? `'${value}` : value;
   return `"${text.replace(/"/g, '""')}"`;
 }

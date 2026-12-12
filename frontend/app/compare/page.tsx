@@ -59,17 +59,30 @@ export default function ComparePage() {
 
   // Search suggestions：失败（含后端 503）报错+重试，不装无匹配；
   // 真实无匹配是成功返回空数组，不显示错误。
+  const searchQueryRef = useRef("");
   useEffect(() => {
     const guard = suggestionGuard.current;
     const token = guard.next();
     setSuggestions([]);
-    setSearchError(null);
-    if (!query.trim()) return;
+    // 区分改查询与重试同一查询：重试时保留错误提示并显示重试中，
+    // 不能一点击就把错误组件卸载、整个防抖+请求期间空白。
+    if (searchQueryRef.current !== query) {
+      searchQueryRef.current = query;
+      setSearchError(null);
+    }
+    if (!query.trim()) {
+      setSearchError(null);
+      setSearchRetrying(false);
+      return;
+    }
+    setSearchRetrying(true);
     const t = setTimeout(() => {
-      setSearchRetrying(true);
       searchFunds(query)
         .then((r) => {
-          if (guard.isLatest(token)) setSuggestions(r.slice(0, 6));
+          if (guard.isLatest(token)) {
+            setSuggestions(r.slice(0, 6));
+            setSearchError(null);
+          }
         })
         .catch((err: unknown) => {
           if (!guard.isLatest(token)) return;

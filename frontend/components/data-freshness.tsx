@@ -134,7 +134,12 @@ export function provenanceRowText(item: DataProvenanceItem): string {
     `来源：${item.source ?? "未知"}`,
     `抓取时间：${fetched ?? "未知"}`,
   ];
+  // 净值/持仓/行业有数据截至语义，缺失必须明说未知（旧版有
+  // provenance 时整行移除报告期，缺失时用户什么都看不到）；
+  // 名录/基本信息无此语义，不硬凑一行未知。
   if (item.asOf) parts.push(`数据截至：${item.asOf}`);
+  else if (["nav", "holdings", "sectors"].includes(item.module))
+    parts.push("数据截至：未知");
   if (item.note) parts.push(item.note);
   return parts.join("；");
 }

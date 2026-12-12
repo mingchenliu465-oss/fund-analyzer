@@ -75,4 +75,17 @@ describe("provenanceRowText 按模块来源披露", () => {
     expect(text).toContain("抓取时间：未知");
     expect(text).toContain("数据截至：2026年2季度股票投资明细");
   });
+
+  it("持仓/行业报告期缺失明说数据截至未知，基本信息不硬凑", () => {
+    const holdings = provenanceRowText({
+      module: "holdings", label: "前十大持仓", source: "东方财富",
+      fetchedAt: "2026-12-12T06:30:00Z", asOf: null, note: null,
+    });
+    expect(holdings).toContain("数据截至：未知");
+    const basic = provenanceRowText({
+      module: "basic", label: "基本信息", source: "东方财富",
+      fetchedAt: "2026-12-12T06:30:00Z", asOf: null, note: null,
+    });
+    expect(basic).not.toContain("数据截至");
+  });
 });

@@ -136,6 +136,8 @@ export default function FundDetailPage() {
   const {
     data: klineData = [],
     isFetching: klineFetching,
+    isSuccess: klineSuccess,
+    fetchStatus: klineFetchStatus,
     isError: klineError,
     error: klineErrorObj,
     refetch: refetchKline,
@@ -154,6 +156,8 @@ export default function FundDetailPage() {
   const {
     data: navData = [],
     isFetching: navFetching,
+    isSuccess: navSuccess,
+    fetchStatus: navFetchStatus,
     isError: navError,
     error: navErrorObj,
     refetch: refetchNav,
@@ -180,6 +184,9 @@ export default function FundDetailPage() {
         turnover: null,
       }));
   const chartFetching = exchangeTraded ? klineFetching : navFetching;
+  const chartSuccess = exchangeTraded ? klineSuccess : navSuccess;
+  const chartPaused =
+    (exchangeTraded ? klineFetchStatus : navFetchStatus) === "paused";
   const chartError = exchangeTraded ? klineError : navError;
   const chartErrorObj = exchangeTraded ? klineErrorObj : navErrorObj;
   const refetchChart = exchangeTraded ? refetchKline : refetchNav;
@@ -642,8 +649,12 @@ export default function FundDetailPage() {
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              {chartFetching
-                ? "加载中…"
+              {!chartSuccess
+                ? // 尚未成功返回（含离线暂停 isPending+paused）不是
+                  // 空数据：只有成功返回空数组才能显示暂无观测点。
+                  chartPaused
+                  ? "网络暂停，恢复后自动加载…"
+                  : "加载中…"
                 : exchangeTraded
                   ? "暂无行情数据。"
                   : "所选周期内暂无净值观测点。"}

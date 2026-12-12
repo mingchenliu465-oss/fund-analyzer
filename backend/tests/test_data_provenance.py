@@ -203,3 +203,51 @@ def test_disk_roster_provenance_discloses_snapshot():
     # 净值 mock 未入缓存：确定性来源可披露，抓取时间未知不编造。
     assert by_module["nav"].source == fs._NAV_SOURCE
     assert by_module["nav"].fetched_at is None
+
+
+def test_provenance_publish_and_read_are_atomic():
+    """发布（缓存+登记）与读取（登记+身份核对）同临界区：
+    并发交错时只能得到旧数据+旧登记或新数据+新登记，
+    不能跨版本配对。用锁占用验证读取确实被发布阻塞。"""
+    import threading
+    from datetime import datetime, timezone
+
+    old_items = [TopHolding(name="旧", code="600000", weight=1.0)]
+    new_items = [TopHolding(name="新", code="600001", weight=2.0)]
+    key = f"holdings:{CODE}"
+    captured_old = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    captured_new = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    fs._cache_nonempty_report(
+        key, old_items, "2026年1季度", fs._HOLDINGS_AS_OF, CODE,
+        captured_at=captured_old, source="旧来源",
+    )
+    item = fs._provenance_item(
+        "holdings", "前十大持仓", cache_key=key, items=old_items,
+    )
+    assert item.source == "旧来源"
+    # 抓取时间 = captured_at（与快照恢复口径一致）。
+    assert item.fetched_at == captured_old.isoformat(timespec="seconds")
+
+    # 持锁期间读取必须阻塞（证明同一临界区），释放后读到新配对。
+    done = threading.Event()
+    result = {}
+
+    def read_new():
+        result["item"] = fs._provenance_item(
+            "holdings", "前十大持仓", cache_key=key, items=new_items,
+        )
+        done.set()
+
+    with fs._PROVENANCE_LOCK:
+        # 模拟发布中途：缓存已换新、登记尚未更新的瞬间若被读到
+        # 就会跨版本配对；锁保证读者只能在发布完成后进入。
+        fs._set_cache(key, new_items, ttl=3600)
+        fs._set_last_good(key, new_items)
+        worker = threading.Thread(target=read_new, daemon=True)
+        worker.start()
+        assert not done.wait(timeout=0.3)
+        fs._record_provenance(key, "新来源", fetched_at=captured_new)
+    assert done.wait(timeout=5)
+    worker.join(timeout=5)
+    assert result["item"].source == "新来源"
+    assert result["item"].fetched_at == captured_new.isoformat(timespec="seconds")

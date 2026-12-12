@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutureTimeoutError
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, Thread, Timer
+from threading import BoundedSemaphore, Lock, RLock, Thread, Timer
 from typing import Any, Callable, TypeVar
 
 import akshare as ak
@@ -157,7 +157,11 @@ def _get_last_good(key: str) -> Any | None:
 # ---------------------------------------------------------------------------
 
 _PROVENANCE: dict[str, dict[str, str | None]] = {}
-_PROVENANCE_LOCK = Lock()
+# 来源登记与数据发布必须同一临界区：发布方在持锁期间同时写入
+# 缓存与登记，读取方在持锁期间同时读登记并核对数据身份。否则
+# 并发刷新交错时，旧数据会配上新来源/新抓取时间（或反之）。
+# 用 RLock 是因为发布方持锁后仍调用 _record_provenance。
+_PROVENANCE_LOCK = RLock()
 
 _NAV_SOURCE = "东方财富（AKShare fund_open_fund_info_em，单位净值+累计净值）"
 _BASIC_SOURCE_EM = "东方财富（AKShare fund_individual_info_em）"
@@ -203,16 +207,20 @@ def _provenance_item(
             as_of=as_of, note=note,
         )
     record = None
+    fetched_at = None
     if cache_key is not None:
+        # 读登记与核对身份在同一临界区内完成，与发布方互斥：
+        # 要么看到发布前的旧数据+旧登记，要么发布后的新+新，
+        # 不存在跨版本配对的窗口。
         with _PROVENANCE_LOCK:
             record = dict(_PROVENANCE.get(cache_key) or {}) or None
-    fetched_at = record.get("fetched_at") if record else None
-    if items is not None and cache_key is not None:
-        if _get_cache(cache_key) is not items and _get_last_good(cache_key) is not items:
-            # 数据已被并发刷新替换：登记的来源/时间属于另一份数据，
-            # 一并作废，只保留调用方给的确定性来源（如净值接口固定）。
-            record = None
-            fetched_at = None
+            fetched_at = record.get("fetched_at") if record else None
+            if items is not None:
+                if _get_cache(cache_key) is not items and _get_last_good(cache_key) is not items:
+                    # 数据已被并发刷新替换：登记的来源/时间属于另
+                    # 一份数据，一并作废，只保留确定性来源。
+                    record = None
+                    fetched_at = None
     source = (record or {}).get("source") or default_source
     return DataProvenanceItem(
         module=module, label=label, source=source, fetched_at=fetched_at,
@@ -328,15 +336,18 @@ def restore_persisted_snapshots() -> None:
                 cls = TopHolding if is_holdings else Sector
                 items = [cls.model_validate(d) for d in raw_items]
                 if items:
-                    _set_last_good(key, items)
-                    # 抓取时间以快照生成时间为准；旧契约无时间时不登记，
-                    # 前端显示未知，不用恢复时刻冒充抓取时刻。
-                    if updated_at:
-                        _record_provenance(
-                            key,
-                            _HOLDINGS_SOURCE if is_holdings else _SECTORS_SOURCE,
-                            fetched_at=str(updated_at),
-                        )
+                    with _PROVENANCE_LOCK:
+                        _set_last_good(key, items)
+                        # 抓取时间以快照采集时刻为准（load_all 的
+                        # updated_at 即 captured_at 优先）；旧契约
+                        # 无时间时不登记，前端显示未知，不用恢复
+                        # 时刻冒充抓取时刻。
+                        if updated_at:
+                            _record_provenance(
+                                key,
+                                _HOLDINGS_SOURCE if is_holdings else _SECTORS_SOURCE,
+                                fetched_at=str(updated_at),
+                            )
                     code = key.split(":", 1)[1]
                     label = as_of or (
                         f"快照生成于 {str(updated_at)[:10]}" if updated_at else None
@@ -1112,7 +1123,7 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         df = df[_NAV_COLUMNS]
         if df.empty:
             return _cache_empty_nav(code, cache_key, df, "empty", None)
-        with _NAV_PUBLISH_LOCK:
+        with _NAV_PUBLISH_LOCK, _PROVENANCE_LOCK:
             _record_nav_fetch(code, "ok")
             _set_cache(cache_key, df, ttl=3600)
             _record_provenance(cache_key, _NAV_SOURCE)
@@ -1329,8 +1340,9 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
     except Exception:
         info = {}
     if info:
-        _record_provenance(cache_key, _BASIC_SOURCE_EM)
-        return _cache_mapping_result(cache_key, info)
+        with _PROVENANCE_LOCK:
+            _record_provenance(cache_key, _BASIC_SOURCE_EM)
+            return _cache_mapping_result(cache_key, info)
 
     # 方案2: 雪球数据源（备用）
     try:
@@ -1344,7 +1356,9 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
         info = {}
 
     if info:
-        _record_provenance(cache_key, _BASIC_SOURCE_XQ)
+        with _PROVENANCE_LOCK:
+            _record_provenance(cache_key, _BASIC_SOURCE_XQ)
+            return _cache_mapping_result(cache_key, info)
     return _cache_mapping_result(cache_key, info)
 
 
@@ -1552,14 +1566,17 @@ def _cache_nonempty_report(
     captured_at: datetime | None = None,
     source: str | None = None,
 ) -> None:
-    with _REPORT_PUBLISH_LOCK:
+    with _REPORT_PUBLISH_LOCK, _PROVENANCE_LOCK:
         _set_last_good(cache_key, items)
         _set_cache(cache_key, items, _HOLDINGS_CACHE_TTL)
         _CACHE.pop(f"{cache_key}:empty_backoff", None)
         if as_of_map is not None and code is not None:
             as_of_map[code] = as_of
-    if source:
-        _record_provenance(cache_key, source)
+        if source:
+            # 抓取时间与快照 captured_at 同一时刻（抓取开始）：
+            # 实时登记与重启恢复后登记口径一致，不一个用开始、
+            # 一个用结束冒充同一概念。
+            _record_provenance(cache_key, source, fetched_at=captured_at)
     # 快照同时保存报告期，重启恢复后仍能披露数据所属时点。
     _persist_snapshot(
         cache_key,

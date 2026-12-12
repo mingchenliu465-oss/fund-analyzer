@@ -494,6 +494,12 @@ describe("profitToneClass / todayInShanghai / escapeCsvCell", () => {
     // 前导空白/竖线同样能触发表格公式解析，不得绕过。
     expect(escapeCsvCell(" =2+2")).toBe("\"' =2+2\"");
     expect(escapeCsvCell("|calc")).toBe("\"'|calc\"");
+    // 制表符/回车开头本身是危险前缀；非规范数字不豁免。
+    expect(escapeCsvCell("\t普通基金")).toBe("\"'\t普通基金\"");
+    expect(escapeCsvCell("\r普通基金")).toBe("\"'\r普通基金\"");
+    expect(escapeCsvCell("+1%%")).toBe("\"'+1%%\"");
+    expect(escapeCsvCell("-1.2.3")).toBe("\"'-1.2.3\"");
+    expect(escapeCsvCell("1,234.56")).toBe('"1,234.56"');
   });
 
   it("持仓数为 0 但总资产为正时判 incomplete 不判 empty", () => {
