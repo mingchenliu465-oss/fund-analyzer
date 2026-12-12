@@ -1061,23 +1061,44 @@ def auto_drip(data: DripCreate) -> dict:
         logger.warning("auto_drip nav fetch failed for %s: %s", upper, exc)
         nav_df = None
 
-    # 3) 批量入库
+    # 3) 在写事务外逐期匹配净值、校验时效并计算份额。
+    orders: dict[str, tuple[float, float]] = {}
+    skip_reasons: dict[str, str] = {}
+    for d in dates:
+        quote = _lookup_nav_on(nav_df, d)
+        if quote is None or quote[0] <= 0:
+            skip_reasons[d] = f"定投日 {d} 无可用净值（可能是非交易日或数据缺失）"
+            continue
+        nav, nav_date = quote
+        nav_age = (date.fromisoformat(d) - nav_date).days
+        if nav_age > _DRIP_MAX_NAV_AGE_DAYS:
+            skip_reasons[d] = f"最近净值日期为 {nav_date}，距定投日 {nav_age} 天，净值已过期"
+            continue
+        orders[d] = (nav, round(data.amount / nav, 2))
+
+    # 4) 批量查重并入库
     conn = get_connection()
     created: list[HoldingItem] = []
     skipped: list[dict] = []
     try:
+        # 首次查重前取得写锁，确保并发请求能看到前一批已提交的持仓。
+        conn.execute("BEGIN IMMEDIATE")
         for d in dates:
-            quote = _lookup_nav_on(nav_df, d)
-            if quote is None or quote[0] <= 0:
-                skipped.append({"date": d, "reason": f"定投日 {d} 无可用净值（可能是非交易日或数据缺失）"})
-                continue
-            nav, nav_date = quote
-            nav_age = (date.fromisoformat(d) - nav_date).days
-            if nav_age > _DRIP_MAX_NAV_AGE_DAYS:
-                skipped.append({"date": d, "reason": f"最近净值日期为 {nav_date}，距定投日 {nav_age} 天，净值已过期"})
-                continue
-            shares = round(data.amount / nav, 2)
             notes = data.notes or f"自动定投 {d}"
+            existing = conn.execute(
+                """SELECT 1 FROM holdings
+                   WHERE upper(fund_code) = upper(?) AND buy_date = ?
+                     AND buy_amount = ? AND notes = ?
+                   LIMIT 1""",
+                [data.fund_code, d, data.amount, notes],
+            ).fetchone()
+            # 已卖出持仓同样参与查重，重复原因优先于本次净值异常。
+            if existing is not None:
+                skip_reasons[d] = "该定投日已存在相同持仓（重复提交已跳过，未重复生成）"
+            if d in skip_reasons:
+                skipped.append({"date": d, "reason": skip_reasons[d]})
+                continue
+            nav, shares = orders[d]
             cur = conn.execute(
                 """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",

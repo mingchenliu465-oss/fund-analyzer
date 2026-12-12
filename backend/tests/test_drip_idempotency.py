@@ -1,0 +1,211 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
+from unittest.mock import Mock
+
+import pandas as pd
+import pytest
+
+import database
+from models.portfolio import DripCreate, SellRequest
+from services import fund_service, portfolio_service
+
+
+DATES = ("2026-03-02", "2026-03-03", "2026-03-04")
+DUPLICATE_REASON = "该定投日已存在相同持仓（重复提交已跳过，未重复生成）"
+
+
+def _nav_history(_code):
+    return pd.DataFrame({
+        "净值日期": pd.to_datetime(list(DATES)),
+        "单位净值": [2.0] * len(DATES),
+    })
+
+
+@pytest.fixture
+def snapshot(monkeypatch, tmp_path):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "portfolio.db")
+    database.init_db()
+    monkeypatch.setattr(fund_service, "_load_fund_list", lambda: [])
+    monkeypatch.setattr(fund_service, "_fetch_nav_history", _nav_history)
+    record = Mock(return_value=None)
+    monkeypatch.setattr(portfolio_service, "_record_snapshot_after_write", record)
+    return record
+
+
+def _plan(*, end_date=DATES[-1], amount=100, fund_code="000001", notes=""):
+    return DripCreate(
+        fund_code=fund_code,
+        fund_name="测试基金",
+        amount=amount,
+        frequency="daily",
+        start_date=DATES[0],
+        end_date=end_date,
+        notes=notes,
+    )
+
+
+def _holdings():
+    with closing(database.get_connection()) as conn:
+        return [tuple(row) for row in conn.execute(
+            "SELECT buy_date, buy_amount, is_sold FROM holdings "
+            "ORDER BY buy_date, buy_amount, id"
+        )]
+
+
+def _duplicates(dates):
+    return [{"date": d, "reason": DUPLICATE_REASON} for d in dates]
+
+
+def _assert_all_duplicates(result):
+    assert result == {"created": 0, "items": [], "skipped": _duplicates(DATES)}
+
+
+def test_identical_retry_does_not_write(snapshot):
+    plan = _plan()
+    first = portfolio_service.auto_drip(plan)
+    assert first["created"] == len(first["items"]) == len(DATES)
+    assert first["skipped"] == []
+    before = _holdings()
+    assert before == [(d, 100, 0) for d in DATES]
+
+    _assert_all_duplicates(portfolio_service.auto_drip(plan))
+    assert _holdings() == before
+    snapshot.assert_called_once_with()
+
+
+def test_extending_plan_only_creates_new_date(snapshot):
+    first = portfolio_service.auto_drip(_plan(end_date=DATES[1]))
+    assert first["created"] == 2
+
+    result = portfolio_service.auto_drip(_plan())
+    assert result["created"] == len(result["items"]) == 1
+    assert result["skipped"] == _duplicates(DATES[:2])
+    assert _holdings() == [(d, 100, 0) for d in DATES]
+    assert snapshot.call_count == 2
+
+
+def test_different_amount_creates_another_batch(snapshot):
+    portfolio_service.auto_drip(_plan())
+    result = portfolio_service.auto_drip(_plan(amount=150))
+
+    assert result["created"] == len(result["items"]) == len(DATES)
+    assert result["skipped"] == []
+    assert _holdings() == [(d, amount, 0) for d in DATES for amount in (100, 150)]
+    assert snapshot.call_count == 2
+
+
+def test_fund_code_ignores_case_and_notes_use_effective_value(snapshot):
+    portfolio_service.auto_drip(_plan(fund_code="abc123"))
+    # 显式备注只与第一期的默认备注相同。
+    result = portfolio_service.auto_drip(_plan(
+        fund_code="ABC123", notes=f"自动定投 {DATES[0]}",
+    ))
+
+    assert result["created"] == len(result["items"]) == 2
+    assert result["skipped"] == _duplicates(DATES[:1])
+    assert snapshot.call_count == 2
+
+
+def test_sold_holding_stays_sold(snapshot):
+    plan = _plan()
+    portfolio_service.auto_drip(plan)
+    with closing(database.get_connection()) as conn:
+        holding_id = conn.execute(
+            "SELECT id FROM holdings WHERE buy_date = ?", [DATES[0]],
+        ).fetchone()["id"]
+    portfolio_service.mark_sold(
+        holding_id,
+        SellRequest(sell_date=DATES[-1], sell_nav=2.0, sell_amount=100.0),
+    )
+    before = _holdings()
+    assert before == [(DATES[0], 100, 1), (DATES[1], 100, 0), (DATES[2], 100, 0)]
+    snapshot.reset_mock()
+
+    _assert_all_duplicates(portfolio_service.auto_drip(plan))
+    assert _holdings() == before
+    snapshot.assert_not_called()
+
+
+def test_retry_recreates_only_deleted_date(snapshot):
+    plan = _plan()
+    portfolio_service.auto_drip(plan)
+    with closing(database.get_connection()) as conn:
+        conn.execute("DELETE FROM holdings WHERE buy_date = ?", [DATES[1]])
+        conn.commit()
+
+    result = portfolio_service.auto_drip(plan)
+    assert result["created"] == len(result["items"]) == 1
+    assert result["skipped"] == _duplicates((DATES[0], DATES[2]))
+    assert _holdings() == [(d, 100, 0) for d in DATES]
+    assert snapshot.call_count == 2
+
+
+def test_duplicate_reason_takes_precedence_over_missing_nav(snapshot, monkeypatch):
+    plan = _plan()
+    portfolio_service.auto_drip(plan)
+    monkeypatch.setattr(fund_service, "_fetch_nav_history", lambda _: None)
+
+    _assert_all_duplicates(portfolio_service.auto_drip(plan))
+    snapshot.assert_called_once_with()
+
+
+def test_second_insert_failure_rolls_back_batch(snapshot):
+    # ABORT 只撤销失败的语句，第一期必须由服务的事务回滚。
+    with closing(database.get_connection()) as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_second_drip BEFORE INSERT ON holdings
+            WHEN (SELECT COUNT(*) FROM holdings) = 1
+            BEGIN
+                SELECT RAISE(ABORT, 'second drip insert failed');
+            END;
+        """)
+        conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match="second drip insert failed"):
+        portfolio_service.auto_drip(_plan())
+
+    assert _holdings() == []
+    snapshot.assert_not_called()
+
+
+def test_write_lock_precedes_duplicate_check(snapshot, monkeypatch):
+    # 即使两个线程恰好串行执行，也能发现写锁被移除或延后。
+    statements = []
+
+    def traced_connection():
+        conn = database.get_connection()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(portfolio_service, "get_connection", traced_connection)
+    portfolio_service.auto_drip(_plan())
+    sql = [" ".join(stmt.upper().split()) for stmt in statements]
+    first_read = next(i for i, stmt in enumerate(sql) if "FROM HOLDINGS" in stmt)
+    assert "BEGIN IMMEDIATE" in sql[:first_read]
+    snapshot.assert_called_once_with()
+
+
+def test_concurrent_submissions_create_one_batch(snapshot, monkeypatch):
+    ready = Barrier(2, timeout=10)
+
+    def fetch_together(code):
+        frame = _nav_history(code)
+        ready.wait()
+        return frame
+
+    monkeypatch.setattr(fund_service, "_fetch_nav_history", fetch_together)
+    plan = _plan()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(portfolio_service.auto_drip, plan) for _ in range(2)]
+        results = [future.result(timeout=20) for future in futures]
+
+    assert not ready.broken
+    assert sum(result["created"] for result in results) == len(DATES)
+    replay, first = sorted(results, key=lambda result: result["created"])
+    assert first["created"] == len(first["items"]) == len(DATES)
+    assert first["skipped"] == []
+    _assert_all_duplicates(replay)
+    assert _holdings() == [(d, 100, 0) for d in DATES]
+    snapshot.assert_called_once_with()
