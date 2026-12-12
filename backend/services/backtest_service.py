@@ -192,10 +192,11 @@ def _yearly_table(strategy: pd.Series, benchmark: pd.Series) -> list[dict]:
                 "year": int(year),
                 "strategy_return": round(s_ret, 6),
                 "benchmark_return": round(b_ret, 6),
-                "excess_return": round(s_ret - b_ret, 6),
+                # 保留未舍入的超额收益用于判定跑赢年份，组装报告时再舍入。
+                "excess_return": s_ret - b_ret,
                 "strategy_max_drawdown": round(_max_drawdown(s_curve), 6),
                 "strategy_volatility": (
-                    round(v, 6) if (v := _annualized_volatility(s_year)) is not None else None
+                    round(v, 6) if (v := _annualized_volatility(s_curve)) is not None else None
                 ),
                 "failed": bool(s_ret - b_ret < 0),
             }
@@ -213,14 +214,16 @@ def _conclusion(
     if completed_trades < 3:
         return "证据不足", f"样本外完成的交易仅 {completed_trades} 笔，不足 3 笔，样本太少"
     win_years = sum(1 for r in yearly if r["excess_return"] > 0)
-    if excess_total > 0 and win_years * 2 >= len(yearly):
+    majority = win_years * 2 > len(yearly)
+    if excess_total > 0 and majority:
         return (
             "成立",
             f"样本外总收益跑赢买入持有，且 {len(yearly)} 年中有 {win_years} 年跑赢基准",
         )
     return (
         "不成立",
-        f"样本外总超额收益为 {excess_total:+.2%}，或跑赢年份不足一半（{win_years}/{len(yearly)}）",
+        f"样本外总超额收益为 {excess_total:+.2%}，"
+        f"跑赢年份{'已过半' if majority else '未过半'}（{win_years}/{len(yearly)}）",
     )
 
 
@@ -310,6 +313,7 @@ def run_backtest(
                 eval_start_idx=eval_start_idx,
             )
             total = float(equity.iloc[-1] / INITIAL_CASH - 1.0)
+            risk_curve = pd.concat([pd.Series([INITIAL_CASH]), equity], ignore_index=True)
             yearly = _yearly_table(equity, benchmark_equity)
             completed = [t for t in trades if t.sell_date is not None]
             conclusion, reason = _conclusion(
@@ -326,16 +330,19 @@ def run_backtest(
                     "total_return": round(total, 6),
                     "benchmark_return": round(benchmark_total, 6),
                     "excess_return": round(total - benchmark_total, 6),
-                    "max_drawdown": round(_max_drawdown(equity), 6),
+                    "max_drawdown": round(_max_drawdown(risk_curve), 6),
                     "volatility": (
                         round(v, 6)
-                        if (v := _annualized_volatility(equity)) is not None
+                        if (v := _annualized_volatility(risk_curve)) is not None
                         else None
                     ),
                     "completed_trades": len(completed),
                     "open_trades": len(trades) - len(completed),
                     "trades": [t.to_dict() for t in trades],
-                    "yearly": yearly,
+                    "yearly": [
+                        {**row, "excess_return": round(row["excess_return"], 6)}
+                        for row in yearly
+                    ],
                     "failed_years": [r["year"] for r in yearly if r["failed"]],
                     "conclusion": conclusion,
                     "conclusion_reason": reason,

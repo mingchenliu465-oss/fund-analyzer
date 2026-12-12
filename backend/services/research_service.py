@@ -195,7 +195,8 @@ def _drawdown_details(frame: pd.DataFrame) -> dict:
     trough_position = int(drawdown.idxmin())
     if float(drawdown.iloc[trough_position]) >= 0:
         return {**empty, "drawdown_days": 0, "recovery_days": 0, "underwater_days": 0, "recovery_status": "no_drawdown"}
-    peak_position = int(nav.iloc[: trough_position + 1].idxmax())
+    # 从谷底向前查找，重复前高取离谷底最近的一次。
+    peak_position = int(nav.iloc[trough_position::-1].idxmax())
     peak_value = float(nav.iloc[peak_position])
     recovered = nav.iloc[trough_position + 1 :]
     recovered = recovered[recovered >= peak_value]
