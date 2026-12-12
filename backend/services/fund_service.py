@@ -467,6 +467,27 @@ def latest_trading_day(today: "date | None" = None) -> "date | None":
     return days[index - 1] if index > 0 else None
 
 
+def is_trading_day(day: "date | None" = None) -> bool | None:
+    """某日是否为交易日，三态：True / False / None（无法确认）。
+
+    None 的情形：日历不可用，或该日落在日历覆盖范围之外——尤其是
+    **覆盖已过期**（日历最后一天早于该日）。日历源按年发布、覆盖到
+    年末，跨年后若源未更新，覆盖外的每个日子都查不到；此时
+    ``latest_trading_day() != today`` 只能证明"日历里没有今天"，
+    不能证明"今天是非交易日"。把覆盖过期误报成非交易日，会让真实
+    交易日的盘中状态整天显示"休市·非交易日"。调用方必须把 None
+    当作"无法确认"，不得当作 False。
+    """
+    days = _trade_calendar()
+    if not days:
+        return None
+    reference = day or datetime.now().date()
+    if reference < days[0] or reference > days[-1]:
+        return None
+    index = bisect.bisect_left(days, reference)
+    return index < len(days) and days[index] == reference
+
+
 def _to_date(value: Any) -> "date | None":
     """把净值日期/日期字符串统一成 date；无法解析返回 None。"""
     if value is None:

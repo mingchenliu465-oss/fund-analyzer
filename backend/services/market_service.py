@@ -456,7 +456,10 @@ def status() -> MarketStatus:
     时间，实测周六 10:00 会返回"交易中" —— 把非交易日谎报成正在交易。
 
     日历不可用时返回"休市"而不是猜成"交易中"：宁可说"无法确认"，也不能
-    把错误状态当成当前事实展示。
+    把错误状态当成当前事实展示。日历**覆盖已过期**（最后一天早于今天）
+    同理：只能证明日历里没有今天，不能证明今天是非交易日——旧实现用
+    ``latest_trading_day() != today`` 判非交易日，跨年日历未更新时会在
+    真实交易日整天误报"休市·非交易日"。
     """
     from services import fund_service
 
@@ -464,15 +467,15 @@ def status() -> MarketStatus:
     current = now.time()
     update_time = now.strftime("%H:%M:%S")
 
-    latest = fund_service.latest_trading_day()
-    if latest is None:
+    trading = fund_service.is_trading_day(now.date())
+    if trading is None:
         return MarketStatus(
             status="休市",
-            session="交易日历不可用，无法确认交易时段",
+            session="交易日历不可用或覆盖已过期，无法确认交易时段",
             update_time=update_time,
         )
-    if latest != now.date():
-        # 今天是周末或法定节假日（最近已发生的交易日不是今天）。
+    if not trading:
+        # 今天在日历覆盖内且不是交易日：周末或法定节假日。
         return MarketStatus(
             status="休市",
             session="非交易日，等待下一交易日",

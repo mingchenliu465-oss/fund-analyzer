@@ -121,12 +121,61 @@ def test_friday_is_recognised_as_a_trading_day():
 
 
 def test_unavailable_calendar_does_not_claim_the_market_is_open():
-    with patch.object(fund_service, "latest_trading_day", return_value=None):
+    with patch.object(fund_service, "is_trading_day", return_value=None):
         result = market_service.status()
 
     assert result.status == "休市"
     assert result.status != "交易中"
     assert "无法确认" in result.session
+
+
+# ---------------------------------------------------------------------------
+# 日历覆盖过期：不得把覆盖外的日子误报成非交易日（V4 第五批 2）
+# ---------------------------------------------------------------------------
+
+
+def test_expired_calendar_coverage_is_unknown_not_non_trading_day():
+    """日历只覆盖到 2026-12-31，2027-01-04（周一）盘中不得报"非交易日"。
+
+    旧实现以 latest_trading_day() != today 判非交易日：覆盖过期时
+    latest 停在 2026-12-31，于是真实交易日整天被误报休市。
+    """
+    calendar = [date(2026, 12, 30), date(2026, 12, 31)]
+    _FakeDateTime.current = datetime(2027, 1, 4, 10, 0)
+    with patch.object(market_service, "datetime", _FakeDateTime), patch.object(
+        fund_service, "_trade_calendar", return_value=calendar
+    ):
+        result = market_service.status()
+
+    assert result.status == "休市"
+    assert result.status != "交易中"
+    assert "无法确认" in result.session
+    assert "非交易日" not in result.session
+
+
+def test_holiday_inside_coverage_is_still_non_trading_day():
+    """覆盖内的法定节假日（工作日）仍须报非交易日，不被过期逻辑吞掉。"""
+    calendar = [date(2026, 9, 30), date(2026, 10, 9)]
+    _FakeDateTime.current = datetime(2026, 10, 1, 10, 0)  # 国庆假期
+    with patch.object(market_service, "datetime", _FakeDateTime), patch.object(
+        fund_service, "_trade_calendar", return_value=calendar
+    ):
+        result = market_service.status()
+
+    assert result.status == "休市"
+    assert "非交易日" in result.session
+
+
+def test_is_trading_day_three_states():
+    calendar = [date(2026, 9, 18), date(2026, 9, 21)]
+    with patch.object(fund_service, "_trade_calendar", return_value=calendar):
+        assert fund_service.is_trading_day(date(2026, 9, 18)) is True
+        assert fund_service.is_trading_day(date(2026, 9, 19)) is False
+        # 覆盖外（过期或早于覆盖起点）是无法确认，不是 False。
+        assert fund_service.is_trading_day(date(2026, 9, 22)) is None
+        assert fund_service.is_trading_day(date(2026, 9, 17)) is None
+    with patch.object(fund_service, "_trade_calendar", return_value=[]):
+        assert fund_service.is_trading_day(date(2026, 9, 18)) is None
 
 
 # ---------------------------------------------------------------------------
