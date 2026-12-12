@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import statistics
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -23,6 +25,20 @@ from models.portfolio import DripCreate, HoldingCreate, HoldingItem, PortfolioSu
 from services import fund_service
 
 logger = logging.getLogger(__name__)
+
+# 写操作提交与快照刷新之间存在窗口：新交易配旧快照会让区间收益
+# 混读且成本对账可能仍通过。同一把锁串行化「写+快照刷新」与
+# 洞察的快照/现金流读取（单进程部署内有效）。
+_WRITE_SNAPSHOT_LOCK = threading.RLock()
+
+
+def _serialized_write(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _WRITE_SNAPSHOT_LOCK:
+            return func(*args, **kwargs)
+
+    return wrapper
 
 
 def _row_to_dict(row: Any) -> dict:
@@ -351,6 +367,7 @@ def _enrich_holding(row: dict) -> HoldingItem:
 # ── CRUD ────────────────────────────────────────────────────────────────────
 
 
+@_serialized_write
 def add_holding(data: HoldingCreate) -> HoldingItem:
     fund_name = _resolve_fund_name(data.fund_code, data.fund_name)
     conn = get_connection()
@@ -367,6 +384,7 @@ def add_holding(data: HoldingCreate) -> HoldingItem:
     return _holding_no_nav(_row_to_dict(row))
 
 
+@_serialized_write
 def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
     with closing(get_connection()) as conn, conn:
         # 在读取份额和买入日期前取得写锁，避免并发修改导致卖出留痕失真。
@@ -407,6 +425,7 @@ def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
     return _holding_no_nav(_row_to_dict(row))
 
 
+@_serialized_write
 def delete_holding(holding_id: int) -> bool:
     conn = get_connection()
     cur = conn.execute("DELETE FROM holdings WHERE id = ?", [holding_id])
@@ -418,6 +437,7 @@ def delete_holding(holding_id: int) -> bool:
     return deleted
 
 
+@_serialized_write
 def update_holding(holding_id: int, data: HoldingCreate) -> HoldingItem | None:
     with closing(get_connection()) as conn, conn:
         def read_holding():
@@ -1076,53 +1096,55 @@ def auto_drip(data: DripCreate) -> dict:
             continue
         orders[d] = (nav, round(data.amount / nav, 2))
 
-    # 4) 批量查重并入库
-    conn = get_connection()
-    created: list[HoldingItem] = []
-    skipped: list[dict] = []
-    try:
-        # 首次查重前取得写锁，确保并发请求能看到前一批已提交的持仓。
-        conn.execute("BEGIN IMMEDIATE")
-        for d in dates:
-            notes = data.notes or f"自动定投 {d}"
-            # 幂等键在生成时落库、之后不可变：用户编辑备注/金额后
-            # 重放原请求仍能命中，不会重复生成。无键的旧记录/手动
-            # 持仓回退到自然键（代码+日期+金额+备注）查重。
-            drip_key = f"{upper}|{d}|{data.amount:.10g}|{notes}"
-            existing = conn.execute(
-                """SELECT 1 FROM holdings
-                   WHERE drip_key = ?
-                      OR (drip_key IS NULL AND upper(fund_code) = upper(?)
-                          AND buy_date = ? AND buy_amount = ? AND notes = ?)
-                   LIMIT 1""",
-                [drip_key, data.fund_code, d, data.amount, notes],
-            ).fetchone()
-            # 已卖出持仓同样参与查重，重复原因优先于本次净值异常。
-            if existing is not None:
-                skip_reasons[d] = "该定投日已存在相同持仓（重复提交已跳过，未重复生成）"
-            if d in skip_reasons:
-                skipped.append({"date": d, "reason": skip_reasons[d]})
-                continue
-            nav, shares = orders[d]
-            cur = conn.execute(
-                """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes, drip_key)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [data.fund_code, fund_name, data.fund_type, d,
-                 data.amount, nav, shares, data.fee, notes, drip_key],
-            )
-            row = conn.execute("SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]).fetchone()
-            created.append(_holding_no_nav(_row_to_dict(row)))
-        conn.commit()
-    except Exception as exc:
-        logger.exception("auto_drip batch insert failed")
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    # 入库到快照刷新与洞察读取串行化（取净值阶段不持锁）。
+    with _WRITE_SNAPSHOT_LOCK:
+        # 4) 批量查重并入库
+        conn = get_connection()
+        created: list[HoldingItem] = []
+        skipped: list[dict] = []
+        try:
+            # 首次查重前取得写锁，确保并发请求能看到前一批已提交的持仓。
+            conn.execute("BEGIN IMMEDIATE")
+            for d in dates:
+                notes = data.notes or f"自动定投 {d}"
+                # 幂等键在生成时落库、之后不可变：用户编辑备注/金额后
+                # 重放原请求仍能命中，不会重复生成。无键的旧记录/手动
+                # 持仓回退到自然键（代码+日期+金额+备注）查重。
+                drip_key = f"{upper}|{d}|{data.amount:.10g}|{notes}"
+                existing = conn.execute(
+                    """SELECT 1 FROM holdings
+                       WHERE drip_key = ?
+                          OR (drip_key IS NULL AND upper(fund_code) = upper(?)
+                              AND buy_date = ? AND buy_amount = ? AND notes = ?)
+                       LIMIT 1""",
+                    [drip_key, data.fund_code, d, data.amount, notes],
+                ).fetchone()
+                # 已卖出持仓同样参与查重，重复原因优先于本次净值异常。
+                if existing is not None:
+                    skip_reasons[d] = "该定投日已存在相同持仓（重复提交已跳过，未重复生成）"
+                if d in skip_reasons:
+                    skipped.append({"date": d, "reason": skip_reasons[d]})
+                    continue
+                nav, shares = orders[d]
+                cur = conn.execute(
+                    """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes, drip_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [data.fund_code, fund_name, data.fund_type, d,
+                     data.amount, nav, shares, data.fee, notes, drip_key],
+                )
+                row = conn.execute("SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]).fetchone()
+                created.append(_holding_no_nav(_row_to_dict(row)))
+            conn.commit()
+        except Exception as exc:
+            logger.exception("auto_drip batch insert failed")
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
-    if created:
-        _record_snapshot_after_write()
-    return {"created": len(created), "items": created, "skipped": skipped}
+        if created:
+            _record_snapshot_after_write()
+        return {"created": len(created), "items": created, "skipped": skipped}
 
 
 # ---------------------------------------------------------------------------
@@ -1244,6 +1266,11 @@ def _load_history_and_cash_flows(period: str) -> tuple[list[dict], list[dict] | 
     快照与现金流必须来自同一时点状态：分开读时，并发卖出+买入可能让
     旧快照配上新交易记录，成本对账仍通过但收益被算错。
     """
+    with _WRITE_SNAPSHOT_LOCK:
+        return _load_history_and_cash_flows_locked(period)
+
+
+def _load_history_and_cash_flows_locked(period: str) -> tuple[list[dict], list[dict] | None]:
     days = {"1W": 7, "1M": 30, "3M": 90, "1Y": 365}.get(period.upper())
     cutoff = (datetime.now() - timedelta(days=days)).date().isoformat() if days else None
     conn = get_connection()
