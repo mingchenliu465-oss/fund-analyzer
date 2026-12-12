@@ -103,3 +103,75 @@ def test_restore_legacy_list_payload_uses_snapshot_time_label():
         fund_service.restore_persisted_snapshots()
         assert fund_service._get_last_good("holdings:161725") == [holding]
         assert fund_service._HOLDINGS_AS_OF["161725"] == "快照生成于 2026-12-09"
+
+
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.executed.append((sql, params))
+
+    def fetchall(self):
+        return self.conn.rows
+
+
+class _FakeConn:
+    def __init__(self, rows=()):
+        self.executed = []
+        self.rows = list(rows)
+        self.committed = False
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+    def commit(self):
+        self.committed = True
+
+    def close(self):
+        pass
+
+
+def test_save_upsert_only_newer_capture_overwrites(monkeypatch):
+    """防乱序守卫必须在 SQL 里：旧采集后落库不得覆盖新快照。"""
+    from datetime import datetime, timezone
+
+    conn = _FakeConn()
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY", False)
+    captured = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+    snapshot_store.save("rankings", {"items": []}, captured_at=captured)
+
+    sql, params = conn.executed[-1]
+    assert "ON CONFLICT (key) DO UPDATE" in sql
+    # 只有采集时刻严格新于库中现值才覆盖；旧行以 updated_at 为基准。
+    assert "EXCLUDED.captured_at > COALESCE(" in sql
+    assert "fa_snapshots.captured_at, fa_snapshots.updated_at" in sql
+    assert params[0] == "rankings"
+    assert params[2] == captured
+    assert conn.committed
+    # 旧表补列语句先于写入执行。
+    assert any("ADD COLUMN IF NOT EXISTS captured_at" in s for s, _ in conn.executed)
+
+
+def test_load_all_prefers_captured_at_as_generation_time(monkeypatch):
+    from datetime import datetime, timezone
+
+    captured = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+    written = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+    conn = _FakeConn(rows=[
+        ("rankings", {"items": []}, written, captured),
+        ("holdings:000001", {"items": []}, written, None),  # 旧行无 captured_at
+    ])
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
+    data = snapshot_store.load_all()
+    assert data["rankings"]["updated_at"] == captured.isoformat()
+    assert data["rankings"]["captured_at"] == captured.isoformat()
+    assert data["holdings:000001"]["updated_at"] == written.isoformat()
+    assert data["holdings:000001"]["captured_at"] is None

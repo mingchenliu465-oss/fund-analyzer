@@ -11,14 +11,34 @@ sectors:{code}）落到一张 fa_snapshots 表里，启动预热时再灌回内�
 
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _TABLE_DDL = (
     "CREATE TABLE IF NOT EXISTS fa_snapshots ("
-    "key TEXT PRIMARY KEY, payload JSONB, updated_at TIMESTAMPTZ DEFAULT now())"
+    "key TEXT PRIMARY KEY, payload JSONB, updated_at TIMESTAMPTZ DEFAULT now(), "
+    "captured_at TIMESTAMPTZ)"
 )
+# 旧表补列：captured_at 是数据采集时刻（版本），防乱序写入的比较基准。
+_CAPTURED_AT_DDL = (
+    "ALTER TABLE fa_snapshots ADD COLUMN IF NOT EXISTS captured_at TIMESTAMPTZ"
+)
+
+
+_SCHEMA_READY = False
+
+
+def _ensure_schema(cur) -> None:
+    # ALTER 即使列已存在也要拿表锁，只在进程内首次读写时执行一次；
+    # 服务重启（或快照库轮换后新进程）会重新确保。
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+    cur.execute(_TABLE_DDL)
+    cur.execute(_CAPTURED_AT_DDL)
+    _SCHEMA_READY = True
 
 
 def _connect():
@@ -47,15 +67,20 @@ def load_all() -> dict[str, dict[str, Any]]:
         if conn is None:
             return {}
         with conn.cursor() as cur:
-            cur.execute(_TABLE_DDL)
-            cur.execute("SELECT key, payload, updated_at FROM fa_snapshots")
-            return {
-                key: {
+            _ensure_schema(cur)
+            cur.execute(
+                "SELECT key, payload, updated_at, captured_at FROM fa_snapshots"
+            )
+            result = {}
+            for key, payload, updated_at, captured_at in cur.fetchall():
+                # 生成时间以采集时刻为准；旧行无 captured_at 时退回 updated_at。
+                generated_at = captured_at or updated_at
+                result[key] = {
                     "payload": payload,
-                    "updated_at": updated_at.isoformat() if updated_at else None,
+                    "updated_at": generated_at.isoformat() if generated_at else None,
+                    "captured_at": captured_at.isoformat() if captured_at else None,
                 }
-                for key, payload, updated_at in cur.fetchall()
-            }
+            return result
     except Exception as exc:
         logger.warning("snapshot load_all failed: %s", exc)
         return {}
@@ -67,8 +92,20 @@ def load_all() -> dict[str, dict[str, Any]]:
                 pass
 
 
-def save(key: str, payload: Any) -> None:
-    """UPSERT 一条快照；任何失败只打 warning，不抛。"""
+def save(
+    key: str, payload: Any, captured_at: datetime | None = None
+) -> None:
+    """UPSERT 一条快照；任何失败只打 warning，不抛。
+
+    防乱序：写入在后台线程里异步执行，先采集的数据可能后落库。
+    UPSERT 带版本守卫——只有采集时刻严格新于库中现值才允许覆盖，
+    旧数据后到会被 SQL 直接丢弃，不会盖掉更新的快照。旧行没有
+    captured_at 时以其 updated_at（旧版写入时刻）为比较基准。
+    captured_at 应为**抓取开始**时刻：慢的旧抓取后完成时，其采集
+    时刻仍早于新抓取，守卫才拦得住。缺省取调用时刻。
+    """
+    # 默认采集时刻在建连之前定格，连接耗时不进版本比较。
+    captured = captured_at or datetime.now(timezone.utc)
     conn = None
     try:
         conn = _connect()
@@ -77,13 +114,20 @@ def save(key: str, payload: Any) -> None:
         from psycopg.types.json import Jsonb
 
         with conn.cursor() as cur:
-            cur.execute(_TABLE_DDL)
+            _ensure_schema(cur)
             cur.execute(
-                "INSERT INTO fa_snapshots (key, payload, updated_at) "
-                "VALUES (%s, %s, now()) "
+                # updated_at 保持"实际写入时刻"语义（now()），版本比较
+                # 只看 captured_at；严格 > 保证同版本不互覆。
+                "INSERT INTO fa_snapshots (key, payload, updated_at, captured_at) "
+                "VALUES (%s, %s, now(), %s) "
                 "ON CONFLICT (key) DO UPDATE "
-                "SET payload = EXCLUDED.payload, updated_at = now()",
-                (key, Jsonb(payload)),
+                "SET payload = EXCLUDED.payload, "
+                "updated_at = now(), "
+                "captured_at = EXCLUDED.captured_at "
+                "WHERE EXCLUDED.captured_at > COALESCE("
+                "fa_snapshots.captured_at, fa_snapshots.updated_at, "
+                "'-infinity'::timestamptz)",
+                (key, Jsonb(payload), captured),
             )
         conn.commit()
     except Exception as exc:

@@ -15,7 +15,7 @@ import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutureTimeoutError
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, Lock, Thread, Timer
 from typing import Any, Callable, TypeVar
@@ -174,13 +174,18 @@ def _cache_mapping_result(
 # ---------------------------------------------------------------------------
 
 
-def _persist_snapshot(key: str, payload: Any) -> None:
+def _persist_snapshot(
+    key: str, payload: Any, captured_at: datetime | None = None
+) -> None:
+    # 采集时刻在起线程前定格（缺省为现在）：后台写入乱序时，库端
+    # 靠它判断新旧，旧数据后落库不会覆盖新快照。
+    captured = captured_at or datetime.now(timezone.utc)
     try:
         from services import snapshot_store
 
         Thread(
             target=snapshot_store.save,
-            args=(key, payload),
+            args=(key, payload, captured),
             daemon=True,
             name="snapshot-save",
         ).start()
@@ -1405,6 +1410,7 @@ def _cache_nonempty_report(
     as_of: str,
     as_of_map: dict[str, str | None] | None = None,
     code: str | None = None,
+    captured_at: datetime | None = None,
 ) -> None:
     with _REPORT_PUBLISH_LOCK:
         _set_last_good(cache_key, items)
@@ -1419,6 +1425,7 @@ def _cache_nonempty_report(
             "items": [item.model_dump(mode="json", by_alias=True) for item in items],
             "as_of": as_of,
         },
+        captured_at=captured_at,
     )
 
 
@@ -1438,6 +1445,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
     if cached:
         return cached
 
+    captured_at = datetime.now(timezone.utc)
     try:
         # 空日期让上游返回最新可用披露期；固定年份会把过期季报冒充当前持仓。
         df = _call_akshare(ak.fund_portfolio_hold_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
@@ -1475,7 +1483,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
         if not holdings:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_quarter)
-        _cache_nonempty_report(cache_key, holdings, as_of, _HOLDINGS_AS_OF, code)
+        _cache_nonempty_report(cache_key, holdings, as_of, _HOLDINGS_AS_OF, code, captured_at)
         return holdings
     except Exception as exc:
         logger.warning("Real holdings fetch failed for %s: %s", code, exc)
@@ -1503,6 +1511,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
     if cached:
         return cached
 
+    captured_at = datetime.now(timezone.utc)
     try:
         df = _call_akshare(ak.fund_portfolio_industry_allocation_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
         if df.empty:
@@ -1578,7 +1587,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         if not sectors:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_period)
-        _cache_nonempty_report(cache_key, sectors, as_of, _SECTORS_AS_OF, code)
+        _cache_nonempty_report(cache_key, sectors, as_of, _SECTORS_AS_OF, code, captured_at)
         return sectors
     except Exception as exc:
         logger.warning("Real sectors fetch failed for %s: %s", code, exc)
@@ -1650,6 +1659,7 @@ def rankings(limit: int = 10) -> list[FundSummary]:
 
 def _refresh_rankings() -> None:
     global _RANKINGS_RETRY_AT
+    captured_at = datetime.now(timezone.utc)
     try:
         fresh = _fetch_rankings()
         if fresh:
@@ -1658,6 +1668,7 @@ def _refresh_rankings() -> None:
             _persist_snapshot(
                 "rankings",
                 {"items": [f.model_dump(mode="json", by_alias=True) for f in fresh]},
+                captured_at=captured_at,
             )
     except Exception:
         logger.warning("Rankings refresh failed; retaining snapshot", exc_info=True)
