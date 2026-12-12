@@ -236,19 +236,39 @@ FORBIDDEN_PATTERNS = {
 
 
 # 唯一窄例外：analysis_service 的循环区块 Bootstrap 用固定种子 RNG 对
-# 真实历史收益重抽样估计波动率置信区间（审计批3第3条明确要求），
-# 只重排已有观测、不生成任何金融数据。除此一行外 random 仍全面禁止。
-ALLOWED_RANDOM_LINES = {("analysis_service.py", "np.random.default_rng")}
+# 真实历史收益重抽样估计波动率置信区间，只重排已有观测、不生成任何
+# 金融数据。例外只认这一行原文且全仓只允许出现一次；同一文件里
+# 任何其他 default_rng 用法（如 .normal() 生成假收益）仍被拒绝。
+ALLOWED_RANDOM_LINE = ("analysis_service.py", "rng = np.random.default_rng(seed)")
+
+
+def _scan_offenders(filename: str, text: str, pattern: str) -> list[str]:
+    offenders = []
+    allowed_used = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not re.search(pattern, line):
+            continue
+        if (filename, line.strip()) == ALLOWED_RANDOM_LINE and not allowed_used:
+            allowed_used = True
+            continue
+        offenders.append(f"{filename}:{lineno}: {line.strip()}")
+    return offenders
+
+
+def test_random_allowlist_cannot_be_used_to_generate_fake_data():
+    fake = "fake_returns = np.random.default_rng(42).normal(0, 0.02, 252)"
+    assert _scan_offenders("analysis_service.py", fake, r"\brandom\b")
+    legit = "    rng = np.random.default_rng(seed)"
+    assert _scan_offenders("analysis_service.py", legit, r"\brandom\b") == []
+    # 同一行出现两次，第二次不再豁免。
+    assert _scan_offenders("analysis_service.py", legit + "\n" + legit, r"\brandom\b")
 
 
 @pytest.mark.parametrize("pattern,reason", sorted(FORBIDDEN_PATTERNS.items()))
 def test_services_contain_no_fabricated_data_generators(pattern, reason):
     offenders = []
     for path in sorted(SERVICES_DIR.glob("*.py")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if not re.search(pattern, line):
-                continue
-            if any(path.name == name and token in line for name, token in ALLOWED_RANDOM_LINES):
-                continue
-            offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+        offenders += _scan_offenders(
+            path.name, path.read_text(encoding="utf-8"), pattern
+        )
     assert not offenders, f"{reason} —— 发现: {offenders}"

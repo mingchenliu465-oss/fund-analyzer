@@ -130,3 +130,39 @@ def test_zero_common_days_and_model_serialization(monkeypatch):
     perf_payload = FundPerformance(**performance).model_dump(by_alias=True)
     assert perf_payload["metrics"]["comparableFundReturn"] is None
     assert perf_payload["coverage"]["commonEndDate"] is None
+
+
+def test_no_common_days_with_overlapping_ranges(monkeypatch):
+    # 双方区间重叠但观测日完全错开（基金 5/7 日、基准 6/8 日，
+    # 均在截止日内）：共同交易日为 0，可比收益必须不可用，
+    # 不能各取首尾硬算超额。
+    nav = pd.DataFrame(
+        {
+            "净值日期": [DATES[0], DATES[2]],
+            "单位净值": [1.0, 1.0],
+            "累计净值": [100, 121],
+        }
+    )
+    points = [
+        KlinePoint(date=day, open=v, high=v, low=v, close=v)
+        for day, v in [(DATES[1], 100), (DATES[3], 110)]
+    ]
+    monkeypatch.setattr(
+        overview_service.fund_service, "nav_history", lambda code: nav.copy()
+    )
+    monkeypatch.setattr(
+        overview_service.fund_service,
+        "list_all",
+        lambda: [SimpleNamespace(code=CODE, name="测试基金")],
+    )
+    monkeypatch.setattr(
+        overview_service.market_service, "index_kline", lambda code, period: points
+    )
+    overview = overview_service.overview(CODE, ResearchPeriod.ALL, AS_OF)
+    benchmark = overview["benchmark"]
+    assert benchmark["matched_samples"] == 0
+    assert benchmark["fund_return"] is None
+    assert benchmark["period_return"] is None
+    assert benchmark["excess_return"] is None
+    assert benchmark["common_start_date"] is None
+    assert benchmark["common_end_date"] is None
