@@ -200,8 +200,8 @@ def test_recompute_groups_dates_and_only_copies_changed_items(nav_status):
     missing = old.model_copy(update={"nav_date": None})
     items = [old, correct, missing]
     result = fs._recompute_nav_status(items)
-    assert [f.nav_status for f in result] == ["stale", "stale", "unavailable"]
-    assert nav_status.call_count == 2
+    assert [f.nav_status for f in result] == ["stale", "stale", "unknown"]
+    assert nav_status.call_count == 1  # 同观测日只算一次，无日期不算
     assert result[1] is correct
     assert old.nav_status == missing.nav_status == "fresh"
     assert fs._recompute_nav_status(result) is result

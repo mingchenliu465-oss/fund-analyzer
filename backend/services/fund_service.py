@@ -419,14 +419,23 @@ def nav_data_status(observation: Any, today: "date | None" = None) -> str:
 
 
 def _recompute_nav_status(items: list[FundSummary]) -> list[FundSummary]:
-    """按观测日重算新鲜度，保留原始缓存条目，状态未变时复用整个列表。"""
-    statuses: dict[str | None, str] = {}
+    """按观测日重算新鲜度，保留原始缓存条目，状态未变时复用整个列表。
+
+    无观测日的条目不改写既有状态约定（榜单源无日期时 nav_status=None），
+    只有一个例外：没有观测日却标 fresh 是无法证明的新鲜，降级为 unknown。
+    """
+    statuses: dict[str, str] = {}
     result = items
     for index, item in enumerate(items):
         observed = item.nav_date
-        if observed not in statuses:
-            statuses[observed] = nav_data_status(observed)
-        status = statuses[observed]
+        if observed is None:
+            if item.nav_status != NAV_STATUS_FRESH:
+                continue
+            status = NAV_STATUS_UNKNOWN
+        else:
+            if observed not in statuses:
+                statuses[observed] = nav_data_status(observed)
+            status = statuses[observed]
         if item.nav_status != status:
             if result is items:
                 result = items.copy()
