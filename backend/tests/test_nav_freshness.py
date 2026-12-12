@@ -343,3 +343,31 @@ def test_case_h_future_observation_is_not_fresh(calendar):
     assert fund_service.nav_data_status(
         date(2026, 9, 21), today=FRIDAY
     ) == fund_service.NAV_STATUS_UNKNOWN
+
+
+def test_today_observation_is_fresh_even_if_calendar_coverage_expired():
+    """观测日就是今天本身证明当前净值；日历覆盖过期只影响更早观测。"""
+    expired = _synthetic_calendar(date(2019, 1, 1), FRIDAY)
+    monday = date(2026, 9, 21)
+    with patch.object(fund_service, "_trade_calendar", return_value=expired):
+        assert fund_service.nav_data_status(monday, today=monday) == fund_service.NAV_STATUS_FRESH
+        # 昨天（周日无观测语义下取周五）仍因覆盖过期判 unknown，对照组。
+        assert fund_service.nav_data_status(FRIDAY, today=monday) == fund_service.NAV_STATUS_UNKNOWN
+
+
+def test_nav_history_drops_non_finite_nav_rows_at_entry():
+    """inf 单位/累计净值是脏数据，入口丢弃，不得进入收益计算。"""
+    unit = pd.DataFrame({
+        "净值日期": ["2026-09-16", "2026-09-17", "2026-09-18"],
+        "单位净值": [1.0, float("inf"), 1.02],
+        "日增长率": [0.0, 0.0, 0.0],
+    })
+    cumulative = pd.DataFrame({
+        "净值日期": ["2026-09-16", "2026-09-17", "2026-09-18"],
+        "累计净值": [2.0, 2.01, float("inf")],
+    })
+    with patch.dict(fund_service._CACHE, {}, clear=True), \
+         patch.object(fund_service, "_call_akshare", side_effect=[unit, cumulative]):
+        df = fund_service._fetch_nav_history("000001")
+    assert len(df) == 1
+    assert df["单位净值"].iloc[0] == 1.0

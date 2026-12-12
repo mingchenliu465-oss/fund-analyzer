@@ -523,8 +523,13 @@ def nav_data_status(observation: Any, today: "date | None" = None) -> str:
         # unknown 是诚实降级，好过把旧净值冒充 fresh。
         # 未来日期的观测同样不能当作当前净值。
         reference = today or datetime.now().date()
+        if observed > reference:
+            return NAV_STATUS_UNKNOWN
+        if observed == reference:
+            # 观测日就是今天本身即证明是当前净值，不依赖日历覆盖。
+            return NAV_STATUS_FRESH
         days = _trade_calendar()
-        if observed > reference or not days or days[-1] < reference:
+        if not days or days[-1] < reference:
             return NAV_STATUS_UNKNOWN
         return NAV_STATUS_FRESH
     if behind >= _NAV_INACTIVE_TRADING_DAYS:
@@ -897,17 +902,25 @@ def _record_nav_fetch(code: str, status: str, reason: str | None = None) -> None
     _last_nav_fetch.update({"code": code, "status": status, "reason": reason})
 
 
+_NAV_PUBLISH_LOCK = Lock()
+
+
 def _cache_empty_nav(
     code: str, cache_key: str, empty: pd.DataFrame, status: str, reason: str | None
 ) -> pd.DataFrame:
-    """空/失败结果短缓存，但不得覆盖并发请求刚取得的有效净值。"""
-    cached = _get_cache(cache_key)
-    if cached is not None and not cached.empty:
-        _record_nav_fetch(code, "ok")
-        return cached
-    _record_nav_fetch(code, status, reason)
-    _set_cache(cache_key, empty, ttl=_EMPTY_RESULT_TTL)
-    return empty
+    """空/失败结果短缓存，但不得覆盖并发请求刚取得的有效净值。
+
+    检查与写入必须与成功发布共用同一把锁：无锁时空结果线程可能
+    先检查（无缓存）、成功线程随后写入、空结果再写入覆盖成功。
+    """
+    with _NAV_PUBLISH_LOCK:
+        cached = _get_cache(cache_key)
+        if cached is not None and not cached.empty:
+            _record_nav_fetch(code, "ok")
+            return cached
+        _record_nav_fetch(code, status, reason)
+        _set_cache(cache_key, empty, ttl=_EMPTY_RESULT_TTL)
+        return empty
 
 
 def _fetch_nav_history(code: str) -> pd.DataFrame:
@@ -948,13 +961,13 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         unit["净值日期"] = pd.to_datetime(unit["净值日期"])
         unit["单位净值"] = pd.to_numeric(unit["单位净值"], errors="coerce")
         unit = unit.dropna(subset=["单位净值"])
-        nonpositive_unit = int((unit["单位净值"] <= 0).sum())
+        nonpositive_unit = int((~(unit["单位净值"] > 0) | ~unit["单位净值"].map(math.isfinite)).sum())
         if nonpositive_unit:
             logger.warning(
-                "nav history %s: dropping %d rows with non-positive unit NAV",
+                "nav history %s: dropping %d rows with non-positive/non-finite unit NAV",
                 code, nonpositive_unit,
             )
-            unit = unit[unit["单位净值"] > 0]
+            unit = unit[(unit["单位净值"] > 0) & unit["单位净值"].map(math.isfinite)]
         # 与累计净值侧对齐：单位净值侧也按日期去重（保留最后一行）。
         # 此前只有累计侧去重，上游若在单位侧返回重复日期，merge 会把
         # 同一天放大成多行（nav_store._normalize 本来就有去重，两条
@@ -969,13 +982,13 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         cumulative["净值日期"] = pd.to_datetime(cumulative["净值日期"])
         cumulative["累计净值"] = pd.to_numeric(cumulative["累计净值"], errors="coerce")
         cumulative = cumulative.dropna(subset=["累计净值"])
-        nonpositive_cum = int((cumulative["累计净值"] <= 0).sum())
+        nonpositive_cum = int((~(cumulative["累计净值"] > 0) | ~cumulative["累计净值"].map(math.isfinite)).sum())
         if nonpositive_cum:
             logger.warning(
-                "nav history %s: dropping %d rows with non-positive cumulative NAV",
+                "nav history %s: dropping %d rows with non-positive/non-finite cumulative NAV",
                 code, nonpositive_cum,
             )
-            cumulative = cumulative[cumulative["累计净值"] > 0]
+            cumulative = cumulative[(cumulative["累计净值"] > 0) & cumulative["累计净值"].map(math.isfinite)]
         cumulative = cumulative.drop_duplicates(subset=["净值日期"], keep="last")
 
         df = unit.merge(cumulative[["净值日期", "累计净值"]], on="净值日期", how="left")
@@ -990,8 +1003,9 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         df = df[_NAV_COLUMNS]
         if df.empty:
             return _cache_empty_nav(code, cache_key, df, "empty", None)
-        _record_nav_fetch(code, "ok")
-        _set_cache(cache_key, df, ttl=3600)
+        with _NAV_PUBLISH_LOCK:
+            _record_nav_fetch(code, "ok")
+            _set_cache(cache_key, df, ttl=3600)
         return df
     except Exception as exc:
         logger.warning("nav history fetch failed for %s: %s", code, exc)
