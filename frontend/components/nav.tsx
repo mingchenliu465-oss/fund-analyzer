@@ -109,7 +109,7 @@ export function Nav() {
       {/* Mobile header */}
       <header className="sticky top-0 z-40 w-full border-b border-border bg-background lg:hidden">
         <div className="mx-auto flex h-14 items-center justify-between px-4">
-          <Link href="/" className="flex items-center gap-2.5">
+          <Link href="/" onClick={() => setMobileOpen(false)} className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center border border-foreground bg-foreground">
               <span className="text-sm font-semibold text-background" style={{ fontFamily: SERIF }}>智</span>
             </div>
@@ -119,7 +119,7 @@ export function Nav() {
 
           <button
             onClick={() => setMobileOpen(!mobileOpen)}
-            className="inline-flex h-9 w-9 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex h-11 w-11 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
             aria-label="切换导航"
             aria-expanded={mobileOpen}
           >
