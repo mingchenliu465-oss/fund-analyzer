@@ -182,4 +182,4 @@ def test_index_return_single_trading_day_for_both_ends_is_zero():
     with patch.object(market_service, "index_kline", return_value=[point]):
         result = portfolio_service._fetch_index_return("sh000300", "2026-10-28", "2026-10-29")
         # 两端映射到同一交易日时指数收益为 0，是合法的对齐结果。
-        assert result == {"start_date": "2026-10-28", "end_date": "2026-10-28", "return_pct": 0}
+        assert result == {"start_date": "2026-10-28", "end_date": "2026-10-28", "return_pct": 0, "raw_return_pct": 0.0}

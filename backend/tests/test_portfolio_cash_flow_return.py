@@ -117,7 +117,8 @@ def test_index_uses_last_quote_on_or_before_each_snapshot(monkeypatch):
         ("2026-01-02", 100), ("2026-01-05", 101), (END, float("nan")),
         (START, 0), ("2026-01-03", float("inf")),
     ])
-    assert result == {"start_date": "2026-01-02", "end_date": "2026-01-13", "return_pct": 5}
+    assert result["start_date"] == "2026-01-02" and result["end_date"] == "2026-01-13"
+    assert result["return_pct"] == 5 and result["raw_return_pct"] == pytest.approx(5)
 
 
 def test_index_ten_day_limit(monkeypatch):
@@ -125,8 +126,9 @@ def test_index_ten_day_limit(monkeypatch):
     assert _index(monkeypatch, [("2025-12-24", 100), (END, 110)]) is None
     assert _index(monkeypatch, [(START, 100), (MID, 101)], end="2026-01-20") is None
     assert _index(monkeypatch, [(MID, 100), (END, 110)]) is None
-    # 末日后点不参与；两端同落 START 交易日且回退恰 10 天 -> 0%。
-    assert _index(monkeypatch, [(START, 100), ("2026-01-15", 110)])["return_pct"] == 0
+    # 末日后点不参与；10 天区间内只有首日一个指数观测，无法证明期间
+    # 无交易（可能是行情停更），不得报 0%。
+    assert _index(monkeypatch, [(START, 100), ("2026-01-15", 110)]) is None
 
 
 def test_insights_compares_actual_snapshot_dates(monkeypatch):
@@ -164,7 +166,7 @@ def test_early_liquidation_tiny_denominator_is_unavailable():
     lot = _lot(START, 100, sold="2026-01-05", proceeds=110)
     result = service._calculate_portfolio_return(_snapshots(100, 0, 100, 0), [lot])
     assert result["portfolio_return_pct"] is None
-    assert "清仓" in result["reason"]
+    assert "加权本金" in result["reason"]
 
 
 def test_backfilled_lot_created_after_end_snapshot_is_unavailable():
@@ -200,11 +202,68 @@ def test_index_invalid_duplicate_does_not_overwrite_valid_close(monkeypatch):
     result = _index(monkeypatch, [
         ("2026-01-02", 100), (END, 121), (END, float("nan")),
     ])
-    assert result == {"start_date": "2026-01-02", "end_date": END, "return_pct": 21}
+    assert result["start_date"] == "2026-01-02" and result["end_date"] == END
+    assert result["return_pct"] == 21 and result["raw_return_pct"] == pytest.approx(21)
 
 
 def test_index_weekend_both_ends_same_trading_day_is_zero(monkeypatch):
     points = [SimpleNamespace(date="2026-01-09", close=100)]
     monkeypatch.setattr(market_service, "index_kline", lambda code, period: points)
     result = service._fetch_index_return("sh000300", "2026-01-10", "2026-01-11")
-    assert result == {"start_date": "2026-01-09", "end_date": "2026-01-09", "return_pct": 0}
+    assert result == {"start_date": "2026-01-09", "end_date": "2026-01-09", "return_pct": 0, "raw_return_pct": 0.0}
+
+
+def test_deleted_round_trip_caught_by_intermediate_snapshot():
+    # 首末成本相抵，但中间快照成本翻倍证明区间内有买入记录缺失。
+    points = [
+        {"date": START, "total_value": 100, "total_cost": 100},
+        {"date": MID, "total_value": 200, "total_cost": 200},
+        {"date": END, "total_value": 100, "total_cost": 100},
+    ]
+    result = service._calculate_portfolio_return(points, [_lot(START, 100)])
+    assert result["portfolio_return_pct"] is None
+    assert result["net_cash_flow"] is None
+    assert "中间快照" in result["reason"]
+
+
+def test_missing_end_value_does_not_leak_zero_cash_flow():
+    points = _snapshots(100, None, 100, 200)
+    result = service._calculate_portfolio_return(points, [_lot(START, 100)])
+    assert result["portfolio_return_pct"] is None
+    assert result["net_cash_flow"] is None
+    assert result["cash_flow_count"] is None
+
+
+def test_backfilled_completed_before_start_does_not_block():
+    lot = dict(
+        _lot("2025-10-01", 100, sold="2025-11-01", proceeds=110),
+        created_at=f"{MID} 10:00:00",
+    )
+    result = service._calculate_portfolio_return(
+        _snapshots(100, 110, 100, 100), [_lot(START, 100), lot]
+    )
+    assert result["portfolio_return_pct"] == 10
+    assert result["net_cash_flow"] == 0
+
+
+def test_large_buy_on_last_day_is_not_mistaken_for_liquidation():
+    points = [
+        {"date": "2026-01-01", "total_value": 100, "total_cost": 100},
+        {"date": "2026-01-31", "total_value": 10110, "total_cost": 10100},
+    ]
+    lots = [_lot("2026-01-01", 100), _lot("2026-01-31", 10000)]
+    result = service._calculate_portfolio_return(points, lots)
+    assert result["portfolio_return_pct"] == 10
+    assert result["reason"] is None
+
+
+def test_records_unavailable_reason_not_masked_by_snapshot_count():
+    result = service._calculate_portfolio_return([], None)
+    assert "交易记录" in result["reason"]
+
+
+def test_index_stale_feed_before_interval_is_unavailable(monkeypatch):
+    # 指数只到周五，组合区间为下周一至周五：不得报 0%。
+    points = [SimpleNamespace(date="2026-01-09", close=100)]
+    monkeypatch.setattr(market_service, "index_kline", lambda code, period: points)
+    assert service._fetch_index_return("sh000300", "2026-01-12", "2026-01-16") is None
