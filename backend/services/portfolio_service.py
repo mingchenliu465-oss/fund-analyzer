@@ -773,25 +773,40 @@ def _upsert_snapshot(
     """
     today = date.today().isoformat()
     conn = get_connection()
-    conn.execute(
-        """INSERT INTO portfolio_snapshots
-               (date, total_value, total_cost, profit, profit_rate)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(date) DO UPDATE SET
-               total_value = excluded.total_value,
-               total_cost  = excluded.total_cost,
-               profit      = excluded.profit,
-               profit_rate = excluded.profit_rate""",
-        [
-            today,
-            round(float(total_value), 2),
-            round(float(total_cost), 2),
-            round(float(profit), 2),
-            round(float(profit_rate), 2),
-        ],
-    )
-    conn.commit()
-    conn.close()
+    try:
+        # 快照估值反映的持仓状态 = 当前审计日志最大 id 处的状
+        # 态。写路径全程持 _WRITE_SNAPSHOT_LOCK，估值计算与此
+        # 读取之间不会插入新的持仓变更。审计表不存在（极旧库
+        # 未迁移）时留 NULL，对账退回自然日规则，不猜。
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS m FROM holding_audit_log"
+            ).fetchone()
+            audit_max_id = int(row["m"])
+        except Exception:
+            audit_max_id = None
+        conn.execute(
+            """INSERT INTO portfolio_snapshots
+                   (date, total_value, total_cost, profit, profit_rate, audit_max_id)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(date) DO UPDATE SET
+                   total_value = excluded.total_value,
+                   total_cost  = excluded.total_cost,
+                   profit      = excluded.profit,
+                   profit_rate = excluded.profit_rate,
+                   audit_max_id = excluded.audit_max_id""",
+            [
+                today,
+                round(float(total_value), 2),
+                round(float(total_cost), 2),
+                round(float(profit), 2),
+                round(float(profit_rate), 2),
+                audit_max_id,
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _record_snapshot_after_write() -> None:
@@ -959,17 +974,39 @@ def _nav_change_detail_impl(code: str) -> tuple[dict[str, Any] | None, str]:
         # 会把贡献金额压到无法与市值变化对账。ETF 累计净值经份额折算
         # 调整、尺度与单位净值脱钩，只能用累计比值。官方日增长率可用
         # 且与累计增量方向一致时优先用它。
-        computed_pct = (
-            (cum_nav / prev_cum_nav - 1) * 100
-            if is_etf
-            else (cum_nav - prev_cum_nav) / prev_unit_nav * 100
-        )
-        # 官方日增长率优先，但须与累计净值增量推出的涨幅大体一致
-        # （容差覆盖净值 4 位小数与增长率 2 位小数的舍入）：方向对、
-        # 量级错的脏增长率不得直接放大贡献金额。ETF 身份未知时无
-        # 可靠推算口径，增长率可用则用它，不用加法口径硬算。
-        if growth is not None and growth != 0 and (cum_nav - prev_cum_nav) * growth > 0 and (
-            is_etf is None or abs(growth - computed_pct) <= 0.1
+        additive_pct = (cum_nav - prev_cum_nav) / prev_unit_nav * 100
+        ratio_pct = (cum_nav / prev_cum_nav - 1) * 100
+        computed_pct = ratio_pct if is_etf else additive_pct
+        # 官方日增长率优先，但须与累计净值推出的涨幅在舍入误差
+        # 内一致：方向对、量级错的脏增长率不得直接放大贡献金
+        # 额。容差按舍入来源推导而非固定 0.1 个百分点——固定
+        # 容差会放过小涨幅下 10 倍的量级错误（推算 0.01%、
+        # 官方 0.10%）。累计净值 4 位小数，两端各 ±0.00005，
+        # 增量误差 ≤0.0001，除以分母换算成百分点；日增长率
+        # 2 位小数，舍入 ±0.005。
+        def _within_rounding(candidate: float, denominator: float) -> bool:
+            return (
+                growth is not None
+                and growth != 0
+                and (cum_nav - prev_cum_nav) * growth > 0
+                and abs(growth - candidate) <= 0.005 + 0.01 / denominator
+            )
+
+        if is_etf is None:
+            # 身份未知：官方增长率本身与类型无关，但仍须能被
+            # 加法或比值任一口径在舍入内复现；两者都对不上
+            # 说明数据自相矛盾，判不可用，不猜口径硬算。
+            if growth is not None and growth != 0:
+                if _within_rounding(additive_pct, prev_unit_nav) or _within_rounding(
+                    ratio_pct, prev_cum_nav
+                ):
+                    change_pct = growth
+                else:
+                    return None, "missing"
+            else:
+                change_pct = additive_pct
+        elif _within_rounding(
+            computed_pct, prev_cum_nav if is_etf else prev_unit_nav
         ):
             change_pct = growth
         else:
@@ -1702,15 +1739,24 @@ def _load_history_and_cash_flows_locked(
     conn = get_connection()
     try:
         conn.execute("BEGIN")
+        # audit_max_id 列由 init_db 迁移保证；极旧库未迁移时
+        # 退回不读该列（对账走自然日规则），不让整条洞察挂掉。
+        snapshot_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(portfolio_snapshots)")
+        }
+        audit_col = ", audit_max_id" if "audit_max_id" in snapshot_columns else ""
         if cutoff:
             rows = conn.execute(
-                "SELECT date, total_value, total_cost, profit, profit_rate "
+                "SELECT date, total_value, total_cost, profit, profit_rate"
+                f"{audit_col} "
                 "FROM portfolio_snapshots WHERE date >= ? ORDER BY date ASC",
                 [cutoff],
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT date, total_value, total_cost, profit, profit_rate "
+                "SELECT date, total_value, total_cost, profit, profit_rate"
+                f"{audit_col} "
                 "FROM portfolio_snapshots ORDER BY date ASC"
             ).fetchall()
         points = [
@@ -1720,6 +1766,7 @@ def _load_history_and_cash_flows_locked(
                 "total_cost": row["total_cost"],
                 "profit": row["profit"],
                 "profit_rate": row["profit_rate"],
+                "audit_max_id": row["audit_max_id"] if audit_col else None,
             }
             for row in rows
         ]
@@ -1734,17 +1781,26 @@ def _load_history_and_cash_flows_locked(
             ]
             # 审计日志读不出来 = 无法核实删改，现金流一并判不可用，
             # 不能退回"只看现存记录"的旧口径假装核对过。
-            for row in conn.execute(
-                "SELECT holding_id, action, before_json, after_json, recorded_at "
-                "FROM holding_audit_log ORDER BY id ASC"
-            ).fetchall():
-                audit_events.append({
-                    "holding_id": row["holding_id"],
-                    "action": row["action"],
-                    "before": json.loads(row["before_json"]) if row["before_json"] else None,
-                    "after": json.loads(row["after_json"]) if row["after_json"] else None,
-                    "recorded_at": row["recorded_at"],
-                })
+            # 只读首快照日及之后的审计事件：更早的变更必然已
+            # 被首快照反映，与区间对账无关。旧实现每次查询在
+            # 写锁内全量读取并解析全部历史审计（含完整持仓快
+            # 照 JSON），短周期查询也随历史总量变慢。无快照
+            # 时区间收益本就不可用，不必读审计。
+            if points:
+                for row in conn.execute(
+                    "SELECT id, holding_id, action, before_json, after_json, "
+                    "recorded_at FROM holding_audit_log "
+                    "WHERE recorded_at >= ? ORDER BY id ASC",
+                    [points[0]["date"]],
+                ):
+                    audit_events.append({
+                        "id": row["id"],
+                        "holding_id": row["holding_id"],
+                        "action": row["action"],
+                        "before": json.loads(row["before_json"]) if row["before_json"] else None,
+                        "after": json.loads(row["after_json"]) if row["after_json"] else None,
+                        "recorded_at": row["recorded_at"],
+                    })
         except Exception:
             # 快照已成功读出：保留历史趋势，只把现金流标记为不可用，
             # 不能误报成快照不足、也不能丢弃可用历史。
@@ -1764,7 +1820,11 @@ def _load_history_and_cash_flows_locked(
 
 
 def _audit_conflict(
-    audit_events: list[dict], start: datetime, end: datetime
+    audit_events: list[dict],
+    start: datetime,
+    end: datetime,
+    start_audit_id: int | None = None,
+    end_audit_id: int | None = None,
 ) -> str | None:
     """审计日志是否证明区间 [start, end] 的快照与现存记录口径不一致。
 
@@ -1772,23 +1832,42 @@ def _audit_conflict(
     以下变更会让两者对不上，且成本对账可能因金额相抵而漏检，故直接
     依据审计留痕拦截（返回原因）而不是猜：
 
-    - 删除：记录时刻在首快照之后、且被删批次与区间相关（买入不晚于
-      末快照、且不是首快照前已全部卖出的批次）。现存记录里它已消失，
-      现金流会把它当成从未发生，但区间内快照曾经包含它。
+    - 删除：发生在首快照之后、且被删批次与区间相关（买入不晚于
+      末快照、且不是首快照前已全部卖出的批次）。现存记录里它已
+      消失，现金流会把它当成从未发生，但区间内快照曾经包含它。
     - 修改关键字段（代码/日期/金额/份额/费用/卖出信息）：同上，
       快照按旧值估值、现金流按新值计算。
-    - 卖出但卖出日不在区间内（倒签到首快照前、或卖出日晚于末快照
-      却已录入）、或卖出在末快照之后才录入而卖出日在区间内：
-      末/首快照包含的是未卖状态，现金流却按已卖计算。
+    - 卖出日与录入时刻跨越区间边界：卖出日在区间内却在末快照
+      之后才录入（补录/倒签），或卖出日晚于末快照却在末快照前
+      已录入（提前录入未来卖出），或卖出日不晚于首快照却在首
+      快照之后录入。末快照之后正常卖出并录入（卖出日与录入都
+      在末快照后）不拦截——末快照的未卖状态本来就正确。
+    - 区间内补录期初前买入、或末快照后补录区间内买入。
     正常情形不拦截：区间内录入且卖出日在区间内的卖出、只改
-    名称/类型/备注的修改、首快照之前已完成的变更（快照已反映新状态）。
-    审计日志部署前发生的删改不在覆盖内——那部分仍靠成本对账兜底，
-    披露文案必须保留这一边界，不得宣称"全部可检"。
+    名称/类型/备注的修改、首快照之前已完成的变更（快照已反映
+    新状态）。
+
+    「发生在快照之前/之后」优先按快照记录的 audit_max_id 与事件
+    id 精确判断（同日快照后改仓、快照刷新失败也能检出）；旧快
+    照无 audit_max_id 或事件无 id 时退回自然日规则——该情形下同
+    日变更无法区分先后，按已反映处理，这是已知边界。审计日志
+    部署前发生的删改不在覆盖内——那部分仍靠成本对账兜底，披露
+    文案必须保留这一边界，不得宣称"全部可检"。
+
+    结构损坏的审计记录（必要 before/after 缺失、关键日期无效）
+    判记录无效：无法判断相关性时不能当成无关放行。
     """
 
-    def state_relevant(state: object) -> bool:
+    def state_valid(state: object) -> bool:
         if not isinstance(state, dict):
             return False
+        if _insight_date(state.get("buy_date")) is None:
+            return False
+        if state.get("is_sold"):
+            return _insight_date(state.get("sell_date")) is not None
+        return True
+
+    def state_relevant(state: dict) -> bool:
         buy = _insight_date(state.get("buy_date"))
         if buy is None or buy > end:
             return False
@@ -1798,17 +1877,32 @@ def _audit_conflict(
                 return False  # 首快照前已全部卖出，不跨越区间
         return True
 
+    invalid = "组合交易审计日志记录无效，无法核实删改。"
     for event in audit_events:
         if not isinstance(event, dict):
-            return "组合交易审计日志记录无效，无法核实删改。"
+            return invalid
         recorded = _insight_date(str(event.get("recorded_at") or "")[:10])
         if recorded is None:
             return "组合交易审计日志时间无效，无法核实删改。"
-        if recorded <= start:
+        event_id = event.get("id")
+        event_id = event_id if isinstance(event_id, int) else None
+        after_start = (
+            event_id > start_audit_id
+            if event_id is not None and isinstance(start_audit_id, int)
+            else recorded > start
+        )
+        if not after_start:
             continue  # 首快照已反映该变更后的状态
+        after_end = (
+            event_id > end_audit_id
+            if event_id is not None and isinstance(end_audit_id, int)
+            else recorded > end
+        )
         action = event.get("action")
         before, after = event.get("before"), event.get("after")
         if action == "delete":
+            if not state_valid(before):
+                return invalid
             if state_relevant(before):
                 return (
                     "组合审计日志显示区间内有交易被删除"
@@ -1816,10 +1910,10 @@ def _audit_conflict(
                     "快照曾包含该交易而现存记录已无此笔，区间收益不可靠。"
                 )
         elif action == "update":
+            if not state_valid(before) or not state_valid(after):
+                return invalid
             if not (state_relevant(before) or state_relevant(after)):
                 continue
-            if not isinstance(before, dict) or not isinstance(after, dict):
-                return "组合交易审计日志记录无效，无法核实删改。"
             changed = [
                 field for field in _AUDIT_KEY_FIELDS
                 if before.get(field) != after.get(field)
@@ -1832,16 +1926,17 @@ def _audit_conflict(
                     "区间收益不可靠。"
                 )
         elif action == "sell":
-            # 相关性看卖出前状态：倒签卖出的 after 已是"首快照前卖出"，
-            # 只看 after 会把恰恰要拦截的倒签过滤掉。
+            if not state_valid(before) or not state_valid(after):
+                return invalid
+            # 相关性看卖出前状态：倒签卖出的 after 已是"首快照前
+            # 卖出"，只看 after 会把恰恰要拦截的倒签过滤掉。末
+            # 快照后正常卖出的 before 相关，但下方边界判断放行。
             if not (state_relevant(before) or state_relevant(after)):
                 continue
-            sell = _insight_date(
-                after.get("sell_date") if isinstance(after, dict) else None
-            )
+            sell = _insight_date(after.get("sell_date"))
             if sell is None:
-                return "组合交易审计日志记录无效，无法核实删改。"
-            if sell <= start or sell > end or recorded > end:
+                return invalid
+            if sell <= start or (sell > end) != after_end:
                 return (
                     "组合审计日志显示有卖出录入时刻与卖出日跨越区间边界"
                     f"（持仓 #{event.get('holding_id')}，卖出日 {sell.date()}、"
@@ -1849,18 +1944,30 @@ def _audit_conflict(
                     "区间收益不可靠。"
                 )
         elif action in ("create", "drip_create"):
-            # 补录拦截已由 created_at 校验覆盖；审计侧只补一种情形：
-            # 末快照之后补录、买入日在区间内（created_at 缺失时兜底）。
-            if recorded > end and state_relevant(after):
-                buy = _insight_date(after.get("buy_date")) if isinstance(after, dict) else None
-                if buy is not None and start < buy <= end:
-                    return (
-                        "组合审计日志显示末快照之后补录了区间内买入"
-                        f"（持仓 #{event.get('holding_id')}，{recorded.date()} 录入），"
-                        "末快照未包含该现金流，区间收益不可靠。"
-                    )
+            if not state_valid(after):
+                return invalid
+            buy = _insight_date(after.get("buy_date"))
+            if buy is None:
+                return invalid
+            completed_before_start = bool(
+                after.get("is_sold")
+                and (sell_day := _insight_date(after.get("sell_date"))) is not None
+                and sell_day <= start
+            )
+            if after_end and buy <= end and not completed_before_start:
+                return (
+                    "组合审计日志显示末快照之后补录了区间内买入"
+                    f"（持仓 #{event.get('holding_id')}，{recorded.date()} 录入），"
+                    "末快照未包含该现金流，区间收益不可靠。"
+                )
+            if not after_end and buy <= start and not completed_before_start:
+                return (
+                    "组合审计日志显示区间内补录了期初前买入"
+                    f"（持仓 #{event.get('holding_id')}，{recorded.date()} 录入），"
+                    "首快照未包含该持仓，区间收益不可靠。"
+                )
         else:
-            return "组合交易审计日志记录无效，无法核实删改。"
+            return invalid
     return None
 
 
@@ -1903,7 +2010,11 @@ def _calculate_portfolio_return(
     if start is None or end is None or start >= end:
         return unavailable("组合首末快照日期无效或未跨日。")
     if audit_events is not None:
-        conflict = _audit_conflict(audit_events, start, end)
+        conflict = _audit_conflict(
+            audit_events, start, end,
+            start_audit_id=points[0].get("audit_max_id"),
+            end_audit_id=points[-1].get("audit_max_id"),
+        )
         if conflict is not None:
             return unavailable(conflict)
 

@@ -384,3 +384,34 @@ def test_official_growth_magnitude_mismatch_falls_back_to_computed():
          patch.object(service.fund_service, "_is_etf_code", return_value=False):
         detail = service._nav_change_detail("000001")
     assert detail["change_pct"] == pytest.approx(1.0)
+
+
+def test_official_growth_small_move_tenfold_mismatch_rejected():
+    """推算涨幅 0.01%、官方 0.10%（差 10 倍、绝对差 0.09 个百分点）：
+    固定 0.1 容差会放过，按舍入推导的容差必须拒绝并退回推算值。"""
+    frame = pd.DataFrame({
+        "净值日期": [PREV.isoformat(), TODAY.isoformat()],
+        "单位净值": [1.0, 1.0001],
+        "累计净值": [2.0, 2.0001],
+        "日增长率": [0.0, 0.10],
+    })
+    with patch.object(service.fund_service, "_fetch_nav_history", return_value=frame), \
+         patch.object(service.fund_service, "is_current_nav", return_value=True), \
+         patch.object(service.fund_service, "_is_etf_code", return_value=False):
+        detail = service._nav_change_detail("000001")
+    assert detail["change_pct"] == pytest.approx(0.01)
+
+
+def test_unknown_etf_identity_growth_must_match_a_caliber():
+    """ETF 身份未知时官方增长率仍须被加法或比值口径复现；
+    两者都对不上判不可用，不猜口径。"""
+    frame = pd.DataFrame({
+        "净值日期": [PREV.isoformat(), TODAY.isoformat()],
+        "单位净值": [1.0, 1.01],
+        "累计净值": [2.0, 2.01],
+        "日增长率": [0.0, 5.0],  # 加法口径 1%、比值口径 0.5%，均对不上
+    })
+    with patch.object(service.fund_service, "_fetch_nav_history", return_value=frame), \
+         patch.object(service.fund_service, "is_current_nav", return_value=True), \
+         patch.object(service.fund_service, "_is_etf_code", return_value=None):
+        assert service._nav_change_detail("000001") is None

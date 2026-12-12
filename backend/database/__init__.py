@@ -46,7 +46,12 @@ def init_db() -> None:
             total_cost  REAL NOT NULL DEFAULT 0,
             profit      REAL NOT NULL DEFAULT 0,
             profit_rate REAL NOT NULL DEFAULT 0,
-            created_at  TEXT DEFAULT (datetime('now','localtime'))
+            created_at  TEXT DEFAULT (datetime('now','localtime')),
+            -- 快照估值所反映的持仓状态对应的审计日志最大 id：
+            -- 对账据此精确判断变更发生在快照之前还是之后，
+            -- 不靠自然日猜测（同日快照后改仓、刷新失败曾漏检）。
+            -- 旧快照为 NULL，对账退回自然日规则（见 _audit_conflict）。
+            audit_max_id INTEGER
         );
 
         -- 交易变更审计日志：持仓增/删/改/卖出逐笔留痕（before/after 全行快照）。
@@ -73,6 +78,14 @@ def init_db() -> None:
         row["name"]
         for row in conn.execute("PRAGMA table_info(holdings)").fetchall()
     }
+    snapshot_columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(portfolio_snapshots)").fetchall()
+    }
+    if "audit_max_id" not in snapshot_columns:
+        conn.execute(
+            "ALTER TABLE portfolio_snapshots ADD COLUMN audit_max_id INTEGER"
+        )
     if "sell_amount_auto" not in columns:
         conn.execute("ALTER TABLE holdings ADD COLUMN sell_amount_auto REAL")
     if "drip_key" not in columns:

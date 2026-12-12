@@ -261,7 +261,138 @@ def test_reconciliation_ignores_irrelevant_completed_lot_delete():
 def test_loader_returns_audit_events_in_same_read(db):
     created = service.add_holding(_payload())
     service.delete_holding(created.id)
+    # loader 只读首快照日及之后的审计事件，先落一条当日快照。
+    from datetime import date as _date
+    conn = database.get_connection()
+    conn.execute(
+        "INSERT INTO portfolio_snapshots (date, total_value, total_cost) "
+        "VALUES (?, 100, 100)",
+        [_date.today().isoformat()],
+    )
+    conn.commit()
+    conn.close()
     points, records, audit_events = service._load_history_and_cash_flows("ALL")
     assert records == []
     assert [e["action"] for e in audit_events] == ["create", "delete"]
     assert audit_events[1]["before"]["fund_code"] == "000001"
+
+
+# ---------------------------------------------------------------------------
+# 第五批复审修复：审计 id 边界、跨期正常卖出、损坏记录、查询过滤
+# ---------------------------------------------------------------------------
+
+def _points_with_audit(start_audit_id, end_audit_id):
+    return [
+        {"date": START, "total_value": 100, "total_cost": 100,
+         "audit_max_id": start_audit_id},
+        {"date": END, "total_value": 110, "total_cost": 100,
+         "audit_max_id": end_audit_id},
+    ]
+
+
+def test_same_day_edit_after_first_snapshot_detected_by_audit_id():
+    """首日快照生成后改份额、快照刷新失败：自然日规则会漏检，
+    audit_max_id 精确判断事件在首快照之后，必须拦截。"""
+    event = _event(
+        "update", _state(), _state(shares=90, buy_nav=100 / 90),
+        recorded=START,
+    )
+    event["id"] = 11
+    result = service._calculate_portfolio_return(
+        _points_with_audit(10, 20), [LOT], audit_events=[event],
+    )
+    assert result["portfolio_return_pct"] is None
+    assert "关键字段被修改" in result["reason"]
+
+    # 同一事件若已被首快照反映（id 不大于首快照 audit_max_id），放行。
+    reflected = service._calculate_portfolio_return(
+        _points_with_audit(11, 20), [LOT], audit_events=[event],
+    )
+    assert reflected["portfolio_return_pct"] == 10
+
+
+def test_normal_sell_after_end_snapshot_not_blocked():
+    """末快照之后正常卖出并当天录入：末快照未卖状态正确，不误判。"""
+    event = _event(
+        "sell", _state(),
+        _state(is_sold=1, sell_date="2026-01-15", sell_amount=105),
+        recorded="2026-01-15",
+    )
+    result = service._calculate_portfolio_return(
+        POINTS, [LOT], audit_events=[event],
+    )
+    assert result["portfolio_return_pct"] == 10
+
+    # 提前录入未来卖出（录入在区间内、卖出日在末快照后）仍拦截。
+    early = _event(
+        "sell", _state(),
+        _state(is_sold=1, sell_date="2026-01-15", sell_amount=105),
+        recorded=MID,
+    )
+    blocked = service._calculate_portfolio_return(
+        POINTS, [LOT], audit_events=[early],
+    )
+    assert blocked["portfolio_return_pct"] is None
+
+
+def test_corrupt_audit_record_is_not_silently_allowed():
+    """结构损坏（before 缺失/关键日期无效）无法判断相关性，
+    不能当成无关记录放行。"""
+    for event in (
+        _event("delete", None, None),
+        _event("update", {}, {}),
+        _event("delete", _state(buy_date="不是日期"), None),
+        _event("sell", _state(), _state(is_sold=1, sell_date=None)),
+    ):
+        result = service._calculate_portfolio_return(
+            POINTS, [LOT], audit_events=[event],
+        )
+        assert result["portfolio_return_pct"] is None, event
+        assert "记录无效" in result["reason"]
+
+
+def test_audit_log_api_rejects_out_of_range_holding_id(db):
+    app = FastAPI()
+    app.include_router(portfolio_api.router, prefix="/api")
+    with TestClient(app) as client:
+        assert client.get(
+            f"/api/portfolio/audit-log?holding_id={2**63}"
+        ).status_code == 422
+        assert client.get(
+            "/api/portfolio/audit-log?holding_id=0"
+        ).status_code == 422
+        assert client.get(
+            f"/api/portfolio/audit-log?holding_id={2**63 - 1}"
+        ).status_code == 200
+
+
+def test_loader_filters_audit_events_before_first_snapshot(db):
+    created = service.add_holding(_payload())
+    service.delete_holding(created.id)
+    conn = database.get_connection()
+    conn.execute(
+        "UPDATE holding_audit_log SET recorded_at = '2020-01-01 10:00:00'"
+    )
+    conn.execute(
+        "INSERT INTO portfolio_snapshots (date, total_value, total_cost) "
+        "VALUES ('2026-01-04', 100, 100), ('2026-01-14', 110, 100)"
+    )
+    conn.commit()
+    conn.close()
+    points, records, audit_events = service._load_history_and_cash_flows("ALL")
+    assert len(points) == 2
+    assert audit_events == []  # 首快照日之前的审计与区间无关，不读
+
+
+def test_snapshot_records_audit_max_id(db, monkeypatch):
+    created = service.add_holding(_payload())
+    service._upsert_snapshot(100, 100, 0, 0)
+    conn = database.get_connection()
+    row = conn.execute(
+        "SELECT audit_max_id FROM portfolio_snapshots"
+    ).fetchone()
+    max_id = conn.execute(
+        "SELECT MAX(id) AS m FROM holding_audit_log"
+    ).fetchone()["m"]
+    conn.close()
+    assert row["audit_max_id"] == max_id == created.id

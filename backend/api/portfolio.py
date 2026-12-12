@@ -1,6 +1,6 @@
 """持仓管理 REST API。"""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from models.portfolio import DripCreate, HoldingCreate, HoldingItem, PortfolioSummary, SellRequest
 from models.portfolio_insights import PortfolioInsights
@@ -34,7 +34,12 @@ def get_portfolio_insights(period: str = "1M"):
 
 
 @router.get("/audit-log")
-def get_audit_log(holding_id: int | None = None, limit: int = 100):
+def get_audit_log(
+    # holding_id 超出 SQLite 有符号 64 位整数范围时，绑定参数会
+    # 抛 OverflowError 变 500；在请求校验阶段以 422 拒绝。
+    holding_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+    limit: int = 100,
+):
     """交易变更审计日志（最新在前）：增/删/改/卖出逐笔 before/after 留痕。
 
     删除的持仓在 holdings 里已不存在，但审计行保留，可按 holding_id 查回
