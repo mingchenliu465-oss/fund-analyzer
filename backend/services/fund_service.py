@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutureTimeoutError
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, Thread
+from threading import BoundedSemaphore, Lock, Thread, Timer
 from typing import Any, Callable, TypeVar
 
 import akshare as ak
@@ -264,14 +264,23 @@ def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _A
     """
     future: Future[_AkExecute] = Future()
     slots = _AKSHARE_SLOTS
+    released = False
+    release_lock = Lock()
+
+    def _release_slot() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        slots.release()
 
     def _runner() -> None:
         try:
             try:
                 result = func(*args, **kwargs)
             finally:
-                # 调用方超时无法终止线程，只有上游真正结束后才能归还名额。
-                slots.release()
+                _release_slot()
             if not future.done():
                 future.set_result(result)
         except Exception as exc:
@@ -281,11 +290,19 @@ def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _A
     if not slots.acquire(blocking=False):
         name = getattr(func, "__name__", repr(func))
         raise TimeoutError(f"akshare call {name} rejected: too many in-flight calls")
+    # 名额租约：调用方超时无法终止线程，正常情况下等上游真正结束才
+    # 归还；但若上游永久阻塞，8 个名额会被永久占满、进程再也访问
+    # 不了上游。租约到期后强制归还（线程仍为 daemon 自行消亡），
+    # 以极少数失控线程为代价换取服务不被永久砖化。
+    lease = Timer(max(60.0, timeout * 6), _release_slot)
+    lease.daemon = True
+    lease.start()
     try:
         thread = Thread(target=_runner, daemon=True)
         thread.start()
     except BaseException:
-        slots.release()
+        lease.cancel()
+        _release_slot()
         raise
     try:
         return future.result(timeout=timeout)
@@ -779,6 +796,19 @@ def _record_nav_fetch(code: str, status: str, reason: str | None = None) -> None
     _last_nav_fetch.update({"code": code, "status": status, "reason": reason})
 
 
+def _cache_empty_nav(
+    code: str, cache_key: str, empty: pd.DataFrame, status: str, reason: str | None
+) -> pd.DataFrame:
+    """空/失败结果短缓存，但不得覆盖并发请求刚取得的有效净值。"""
+    cached = _get_cache(cache_key)
+    if cached is not None and not cached.empty:
+        _record_nav_fetch(code, "ok")
+        return cached
+    _record_nav_fetch(code, status, reason)
+    _set_cache(cache_key, empty, ttl=_EMPTY_RESULT_TTL)
+    return empty
+
+
 def _fetch_nav_history(code: str) -> pd.DataFrame:
     """获取场外基金历史净值 DataFrame，列：净值日期、单位净值、累计净值、日增长率。
 
@@ -857,17 +887,17 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         df = df.dropna(subset=["累计净值"])
         df = df.sort_values("净值日期").reset_index(drop=True)
         df = df[_NAV_COLUMNS]
-        _record_nav_fetch(code, "ok" if not df.empty else "empty")
-        _set_cache(cache_key, df, ttl=_EMPTY_RESULT_TTL if df.empty else 3600)
+        if df.empty:
+            return _cache_empty_nav(code, cache_key, df, "empty", None)
+        _record_nav_fetch(code, "ok")
+        _set_cache(cache_key, df, ttl=3600)
         return df
     except Exception as exc:
         logger.warning("nav history fetch failed for %s: %s", code, exc)
         reason = f"{type(exc).__name__}: {exc}"
         df = pd.DataFrame(columns=_NAV_COLUMNS)
         df.attrs["_nav_fetch_error"] = reason
-        _record_nav_fetch(code, "failed", reason)
-        _set_cache(cache_key, df, ttl=_EMPTY_RESULT_TTL)
-        return df
+        return _cache_empty_nav(code, cache_key, df, "failed", reason)
 
 
 def total_return_series(df: pd.DataFrame) -> pd.Series:
@@ -1259,17 +1289,46 @@ def _latest_report_period(labels: "pd.Series", code: str, what: str) -> Any | No
     return latest
 
 
+_REPORT_PUBLISH_LOCK = Lock()
+
+
 def _backoff_empty_report(cache_key: str) -> list[Any] | None:
-    _set_cache(f"{cache_key}:empty_backoff", True, _EMPTY_RESULT_TTL)
-    return _get_last_good(cache_key) or None
+    # 与发布共用同一把锁：回退取到的旧数据与报告期字典在同一时点
+    # 对应，不会取到旧持仓却配上刚发布的新报告期。
+    with _REPORT_PUBLISH_LOCK:
+        _set_cache(f"{cache_key}:empty_backoff", True, _EMPTY_RESULT_TTL)
+        return _get_last_good(cache_key) or None
+
+
+def _report_as_of(
+    cache_key: str, items: list[Any] | None, as_of_map: dict[str, str | None], code: str
+) -> str | None:
+    """仅当 items 仍是当前发布的那份数据时才返回其报告期。
+
+    并发发布已替换数据时，旧 items 与字典里的新报告期不配对，
+    宁可返回 None（报告期未知）也不张冠李戴。
+    """
+    if not items:
+        return None
+    with _REPORT_PUBLISH_LOCK:
+        if _get_cache(cache_key) is items or _get_last_good(cache_key) is items:
+            return as_of_map.get(code)
+    return None
 
 
 def _cache_nonempty_report(
-    cache_key: str, items: list[TopHolding] | list[Sector], as_of: str
+    cache_key: str,
+    items: list[TopHolding] | list[Sector],
+    as_of: str,
+    as_of_map: dict[str, str | None] | None = None,
+    code: str | None = None,
 ) -> None:
-    _set_last_good(cache_key, items)
-    _set_cache(cache_key, items, _HOLDINGS_CACHE_TTL)
-    _CACHE.pop(f"{cache_key}:empty_backoff", None)
+    with _REPORT_PUBLISH_LOCK:
+        _set_last_good(cache_key, items)
+        _set_cache(cache_key, items, _HOLDINGS_CACHE_TTL)
+        _CACHE.pop(f"{cache_key}:empty_backoff", None)
+        if as_of_map is not None and code is not None:
+            as_of_map[code] = as_of
     # 快照同时保存报告期，重启恢复后仍能披露数据所属时点。
     _persist_snapshot(
         cache_key,
@@ -1333,8 +1392,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
         if not holdings:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_quarter)
-        _HOLDINGS_AS_OF[code] = as_of
-        _cache_nonempty_report(cache_key, holdings, as_of)
+        _cache_nonempty_report(cache_key, holdings, as_of, _HOLDINGS_AS_OF, code)
         return holdings
     except Exception as exc:
         logger.warning("Real holdings fetch failed for %s: %s", code, exc)
@@ -1437,8 +1495,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         if not sectors:
             return _backoff_empty_report(cache_key)
         as_of = str(latest_period)
-        _SECTORS_AS_OF[code] = as_of
-        _cache_nonempty_report(cache_key, sectors, as_of)
+        _cache_nonempty_report(cache_key, sectors, as_of, _SECTORS_AS_OF, code)
         return sectors
     except Exception as exc:
         logger.warning("Real sectors fetch failed for %s: %s", code, exc)
@@ -1767,8 +1824,8 @@ def get_by_code(code: str) -> FundDetail:
         # 投资风格需要真实持仓风格 / RBSA 等数据才能判定。当前不可得：
         # 一律 None，绝不由基金类型猜一个标签（原文案来自 _style_for_type）。
         investment_style=None,
-        holdings_as_of=_HOLDINGS_AS_OF.get(upper),
-        sectors_as_of=_SECTORS_AS_OF.get(upper),
+        holdings_as_of=_report_as_of(f"holdings:{upper}", holdings_raw, _HOLDINGS_AS_OF, upper),
+        sectors_as_of=_report_as_of(f"sectors:{upper}", sectors_raw, _SECTORS_AS_OF, upper),
     )
 
 

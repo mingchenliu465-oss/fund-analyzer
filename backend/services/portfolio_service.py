@@ -1512,7 +1512,12 @@ def _build_overlap_pairs(value_by_code: dict[str, float]) -> tuple[str, list[dic
         return "unavailable", []
 
     # 每只基金的真实报告期，来自解析后的季度标签；绝不写死年份。
-    as_of_map = {code: fund_service._HOLDINGS_AS_OF.get(code) for code in available_codes}
+    as_of_map = {
+        code: fund_service._report_as_of(
+            f"holdings:{code}", holdings_map[code], fund_service._HOLDINGS_AS_OF, code
+        )
+        for code in available_codes
+    }
 
     pairs: list[dict] = []
     skipped_for_period = 0

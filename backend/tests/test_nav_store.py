@@ -190,3 +190,19 @@ def test_fetch_exception_propagates_when_store_empty(tmp_path):
     fetcher = Mock(side_effect=RuntimeError("上游故障"))
     with pytest.raises(RuntimeError, match="上游故障"):
         nav_store.get_nav_history("000001", fetcher, tmp_path / "nav.db", now=_T0)
+
+
+def test_future_nav_date_does_not_block_refresh(tmp_path):
+    db = tmp_path / "nav.db"
+    t0 = datetime(2026, 12, 12, 18, 0)
+    frame = _frame([("2026-12-11", 1.0, 1.5), ("2027-12-11", 9.9, 9.9)])
+    assert nav_store.save_nav("000001", frame, db_path=db, now=t0) == 1
+    loaded = nav_store.load_nav("000001", db_path=db)
+    assert list(loaded["累计净值"]) == [1.5]
+    # 两小时后仍应刷新，而不是被未来日期当作已取得今日净值。
+    fetcher = Mock(return_value=_frame([("2026-12-12", 1.1, 1.65)]))
+    result = nav_store.get_nav_history(
+        "000001", fetcher, db, now=t0 + timedelta(hours=2)
+    )
+    fetcher.assert_called_once()
+    assert list(result["累计净值"]) == [1.5, 1.65]

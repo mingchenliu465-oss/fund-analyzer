@@ -201,11 +201,15 @@ def test_sectors_refuse_to_merge_when_report_period_column_is_absent():
 
 def _holdings_stub(period: str):
     def _inner(code: str):
-        fund_service._HOLDINGS_AS_OF[code] = period
-        return [
+        items = [
             TopHolding(name="中际旭创", code="300308", weight=12.0),
             TopHolding(name="华虹公司", code="688347", weight=8.0),
         ]
+        # 与真实抓取一致地原子发布，报告期才与这份持仓配对。
+        fund_service._cache_nonempty_report(
+            f"holdings:{code}", items, period, fund_service._HOLDINGS_AS_OF, code
+        )
+        return items
 
     return _inner
 
@@ -226,8 +230,11 @@ def test_overlap_refuses_to_compare_different_report_periods():
     periods = {"000001": QUARTER_OLD, "110022": QUARTER_NEW}
 
     def _stub(code: str):
-        fund_service._HOLDINGS_AS_OF[code] = periods[code]
-        return [TopHolding(name="中际旭创", code="300308", weight=12.0)]
+        items = [TopHolding(name="中际旭创", code="300308", weight=12.0)]
+        fund_service._cache_nonempty_report(
+            f"holdings:{code}", items, periods[code], fund_service._HOLDINGS_AS_OF, code
+        )
+        return items
 
     with patch.object(fund_service, "_fetch_real_holdings", side_effect=_stub):
         status, pairs = portfolio_service._build_overlap_pairs({"000001": 1000.0, "110022": 500.0})

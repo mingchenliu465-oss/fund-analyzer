@@ -15,12 +15,16 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 import pandas as pd
 
@@ -86,16 +90,22 @@ def _normalize(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _record_fetch(conn: sqlite3.Connection, code: str, now: datetime) -> None:
-    """记录本次抓取尝试，最新观测日取合并后库中该基金的最大日期。"""
+    """记录本次抓取尝试；最新观测日只认不晚于今日的真实观测。
+
+    未来日期是脏数据，不能当作"已取得今日净值"长期阻断刷新；
+    fetched_at 只进不退，较早的并发抓取不得覆盖较新的记录。
+    """
+    today = now.date().isoformat()
     conn.execute(
         """
         INSERT INTO nav_fetch_meta (code, fetched_at, latest_date)
-        VALUES (?, ?, (SELECT MAX(date) FROM nav_history WHERE code = ?))
+        VALUES (?, ?, (SELECT MAX(date) FROM nav_history WHERE code = ? AND date <= ?))
         ON CONFLICT(code) DO UPDATE SET
             fetched_at = excluded.fetched_at,
             latest_date = excluded.latest_date
+        WHERE excluded.fetched_at >= nav_fetch_meta.fetched_at
         """,
-        (code, now.isoformat(timespec="seconds"), code),
+        (code, now.isoformat(timespec="seconds"), code, today),
     )
 
 
@@ -108,7 +118,7 @@ def _needs_refresh(code: str, db_path: Path | None, now: datetime) -> bool:
     if meta is None:
         return True  # 旧库已有净值但没有抓取记录，首次读取时刷新
     fetched_at, latest_date = meta
-    if latest_date is not None and latest_date >= now.date().isoformat():
+    if latest_date is not None and latest_date == now.date().isoformat():
         return False
     try:
         elapsed = (now - datetime.fromisoformat(fetched_at)).total_seconds()
@@ -124,7 +134,10 @@ def save_nav(
     now: datetime | None = None,
 ) -> int:
     """把净值帧中的累计净值落库（按 code+date 覆盖写）。返回实际写入行数。"""
+    now = now or datetime.now()
     normalized = _normalize(frame)
+    # 未来日期的净值不可能是真实观测，丢弃而不是落库污染刷新判断。
+    normalized = normalized[normalized[DATE_COL] <= pd.Timestamp(now.date())]
     if normalized.empty:
         return 0
     rows = [
@@ -137,7 +150,7 @@ def save_nav(
             "INSERT OR REPLACE INTO nav_history (code, date, cumulative_nav) VALUES (?, ?, ?)",
             rows,
         )
-        _record_fetch(conn, code, now or datetime.now())
+        _record_fetch(conn, code, now)
         conn.commit()
     finally:
         conn.close()
@@ -152,7 +165,8 @@ def load_nav(code: str, db_path: Path | None = None) -> pd.DataFrame:
     conn = _connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT date, cumulative_nav FROM nav_history WHERE code = ? ORDER BY date ASC",
+            "SELECT date, cumulative_nav FROM nav_history "
+            "WHERE code = ? AND date <= date('now', 'localtime') ORDER BY date ASC",
             (code,),
         ).fetchall()
     finally:
@@ -181,6 +195,28 @@ def get_nav_history(
     时保留并返回旧数据，记录本次尝试时间以退避重试。
     """
     now = (now or datetime.now()).replace(microsecond=0)
+    # 同一基金的刷新串行化：并发抓取后写者可能拿的是较旧修订，
+    # 无条件覆盖会把新净值改回去且当天不再刷新。
+    with _code_lock(code, db_path):
+        return _get_nav_history_locked(code, fetcher, db_path, now)
+
+
+_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _code_lock(code: str, db_path: Path | None) -> threading.Lock:
+    key = (str(db_path) if db_path is not None else "", code)
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.Lock())
+
+
+def _get_nav_history_locked(
+    code: str,
+    fetcher: Callable[[str], pd.DataFrame | None] | None,
+    db_path: Path | None,
+    now: datetime,
+) -> pd.DataFrame:
     stored = load_nav(code, db_path=db_path)
     if not stored.empty and not _needs_refresh(code, db_path, now):
         return stored
@@ -196,12 +232,25 @@ def get_nav_history(
         fetched = None
 
     if fetched is not None and not fetched.empty:
-        if save_nav(code, fetched, db_path=db_path, now=now):
-            return load_nav(code, db_path=db_path)
+        try:
+            if save_nav(code, fetched, db_path=db_path, now=now):
+                return load_nav(code, db_path=db_path)
+        except sqlite3.Error:
+            # 库不可写（锁超时等）不能让已有真实数据也读不出来；
+            # 无存量时直接返回本次抓到的真实帧，不因落库失败丢数据。
+            logger.exception("nav_store save failed for %s; serving fetched/stored data", code)
+            if stored.empty:
+                normalized = _normalize(fetched)
+                return normalized[normalized[DATE_COL] <= pd.Timestamp(now.date())]
+            return stored
 
     if not stored.empty:
-        # 刷新失败也记录尝试时间，避免上游故障时每次读取都重新抓取。
-        with closing(_connect(db_path)) as conn:
-            _record_fetch(conn, code, now)
-            conn.commit()
+        # 刷新失败也记录尝试时间，避免上游故障时每次读取都重新抓取；
+        # 记录本身写失败时仍返回旧数据，退避失效好过读路径报错。
+        try:
+            with closing(_connect(db_path)) as conn:
+                _record_fetch(conn, code, now)
+                conn.commit()
+        except sqlite3.Error:
+            logger.exception("nav_store backoff record failed for %s", code)
     return stored
