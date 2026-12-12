@@ -62,23 +62,10 @@ function commonBaseDate(series: CleanSeries[]): string | null {
   for (const date of first.dates) {
     const allObserved = rest.every((s) => s.byDate.has(date));
     if (!allObserved) continue;
-    const allContinue = series.every(
-      (s) => s.dates.filter((d) => d >= date).length >= 2,
-    );
+    const allContinue = series.every((s) => s.dates[s.dates.length - 1] > date);
     if (allContinue) return date;
   }
   return null;
-}
-
-/** 按输入顺序生成 size 大小的组合（保持原顺序，确定性）。 */
-function combinations<T>(items: T[], size: number): T[][] {
-  if (size === 0) return [[]];
-  if (items.length < size) return [];
-  const [head, ...tail] = items;
-  return [
-    ...combinations(tail, size - 1).map((rest) => [head, ...rest]),
-    ...combinations(tail, size),
-  ];
 }
 
 export function buildCompareChart(inputs: CompareSeriesInput[]): CompareChartData {
@@ -86,19 +73,34 @@ export function buildCompareChart(inputs: CompareSeriesInput[]): CompareChartDat
 
   // 优先让尽可能多的基金同基准绘入；某只基金与他人无共同观测日时将其
   // 移出可绘集合（页面明示未绘入），而不是让所有基金各用不同基准。
+  // 最大可绘子集必以某个共同观测日为基准：逐日统计在该日有观测、且
+  // 之后还有观测的基金集合，取最大者（并列时取输入顺序最靠前的组合，
+  // 与原组合枚举的确定性一致）。复杂度 O(日期数×基金数)，避免基金
+  // 较多时组合枚举指数爆炸冻结页面。
   let chosen: CleanSeries[] = [];
   let baseDate: string | null = null;
-  for (let size = candidates.length; size >= 1 && baseDate === null; size -= 1) {
+  if (candidates.length > 0) {
+    const allDates = Array.from(new Set(candidates.flatMap((s) => s.dates))).sort();
+    let bestIndices: number[] = [];
+    for (const date of allDates) {
+      const eligible = candidates
+        .map((series, index) => ({ series, index }))
+        .filter(({ series }) => series.byDate.has(date) && series.dates[series.dates.length - 1] > date)
+        .map(({ index }) => index);
+      const lexicographicallyEarlier =
+        eligible.length === bestIndices.length &&
+        eligible.some((value, i) => value !== bestIndices[i]) &&
+        eligible[eligible.findIndex((value, i) => value !== bestIndices[i])] <
+          bestIndices[eligible.findIndex((value, i) => value !== bestIndices[i])];
+      if (eligible.length > bestIndices.length || lexicographicallyEarlier) {
+        bestIndices = eligible;
+      }
+    }
     // 只剩单只时仅当最初就只有一只候选才绘（对比页单线无对比意义，
     // 且会掩盖另一只绘不出的事实）；多只候选无共同基准则整图不可用。
-    if (size === 1 && candidates.length > 1) break;
-    for (const subset of combinations(candidates, size)) {
-      const base = commonBaseDate(subset);
-      if (base !== null) {
-        chosen = subset;
-        baseDate = base;
-        break;
-      }
+    if (bestIndices.length >= 2 || (bestIndices.length === 1 && candidates.length === 1)) {
+      chosen = bestIndices.map((index) => candidates[index]);
+      baseDate = commonBaseDate(chosen);
     }
   }
   if (baseDate === null || chosen.length === 0) {

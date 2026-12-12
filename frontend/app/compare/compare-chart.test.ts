@@ -112,3 +112,19 @@ describe("buildCompareChart", () => {
     expect(chart.rows[1].a).toBeCloseTo(1.1);
   });
 });
+
+describe("buildCompareChart 规模", () => {
+  it("多只基金无共同日时不指数爆炸，快速返回空图", () => {
+    const inputs = Array.from({ length: 24 }, (_, i) => ({
+      id: `f${i}`,
+      points: pts([
+        [`20${10 + i}-01-05`, 1.0],
+        [`20${10 + i}-01-06`, 1.01],
+      ]),
+    }));
+    const start = performance.now();
+    const chart = buildCompareChart(inputs);
+    expect(chart.drawableIds).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
