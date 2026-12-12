@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 from api import analysis, backtest, comparison, data_status, fund, history_frequency, market, portfolio, review
+from api import portfolio_lab
 from services import fund_service
 
 # 用于后台预热缓存的线程池
@@ -107,6 +108,7 @@ app.include_router(fund.router, prefix="/api")
 app.include_router(market.router, prefix="/api")
 app.include_router(analysis.router, prefix="/api")
 app.include_router(portfolio.router, prefix="/api")
+app.include_router(portfolio_lab.router, prefix="/api")
 app.include_router(review.router, prefix="/api")
 app.include_router(history_frequency.router, prefix="/api")
 app.include_router(backtest.router, prefix="/api")
