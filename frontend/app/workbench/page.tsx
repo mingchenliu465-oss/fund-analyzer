@@ -14,7 +14,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Link2, RefreshCw, Search, X } from "lucide-react";
+import { Download, Link2, RefreshCw, Search, X } from "lucide-react";
 import {
   apiErrorMessage,
   getComparison,
@@ -46,7 +46,8 @@ import {
   comparisonEvidence,
   type ComparisonMetricKind,
 } from "@/components/metric-evidence-logic";
-import { noteStorageKey } from "./notes-logic";
+import { noteStorageKey, parseStoredNote } from "./notes-logic";
+import { buildWorkbenchReport, reportFilename } from "./report-logic";
 
 /** 线条配色沿用全局变量语义（前景/红/警告/绿），图例标明每条线是哪只基金。 */
 const LINE_COLORS = ["var(--foreground)", "#ff453a", "#ff9f0a", "#30d158"];
@@ -71,6 +72,7 @@ function WorkbenchInner() {
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [copied, setCopied] = useState<"idle" | "done" | "failed">("idle");
+  const [reportMessage, setReportMessage] = useState<string | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -157,6 +159,44 @@ function WorkbenchInner() {
     [result]
   );
   const unavailableFunds = result?.funds.filter((f) => f.status === "unavailable") ?? [];
+
+  // 导出可复核研究报告（Markdown）：数字与当前页面结果同源，
+  // 含已保存的本地研究笔记（未保存草稿不写入，按钮旁已注明）。
+  const exportReport = () => {
+    if (!result) return;
+    let note = null;
+    let noteReadFailed = false;
+    try {
+      note = parseStoredNote(
+        window.localStorage.getItem(
+          noteStorageKey(
+            result.funds.map((fund) => fund.code),
+            result.requested_range
+          )
+        )
+      );
+    } catch {
+      // 读取失败不能静默当作没有笔记：导出后明说报告未含笔记。
+      note = null;
+      noteReadFailed = true;
+    }
+    const exportedAt = new Date();
+    const markdown = buildWorkbenchReport({ result, exportedAt, note });
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = reportFilename(result, exportedAt);
+    anchor.click();
+    URL.revokeObjectURL(url);
+    setReportMessage(
+      noteReadFailed
+        ? "报告已导出，但本地研究笔记读取失败，本报告未包含研究笔记。"
+        : note && (note.conclusion.trim() || note.limitations.trim())
+          ? "报告已导出（含已保存的研究笔记）。"
+          : "报告已导出（无已保存的研究笔记）。"
+    );
+  };
 
   const copyLink = async () => {
     try {
@@ -424,6 +464,25 @@ function WorkbenchInner() {
               </button>
             </div>
           )}
+
+          <div className="mb-5 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={exportReport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            >
+              <Download className="h-3.5 w-3.5" />
+              导出研究报告（Markdown）
+            </button>
+            <span className="text-xs text-muted-foreground">
+              含基金信息、共同区间、指标与口径、回撤事件、数据异常项与已保存的研究笔记；数字与本页一致，不可用项明说不可用。
+            </span>
+            {reportMessage && (
+              <span role="status" className="text-xs text-muted-foreground">
+                {reportMessage}
+              </span>
+            )}
+          </div>
 
           {/* 共同有效区间（常驻） */}
           <section
