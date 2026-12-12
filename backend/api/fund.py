@@ -9,7 +9,11 @@ router = APIRouter(prefix="/funds", tags=["funds"])
 
 @router.get("/search", response_model=list[FundSummary])
 def search_funds(q: str = Query(..., min_length=1, description="基金代码或名称")):
-    return fund_service.search(q)
+    try:
+        return fund_service.search(q)
+    except fund_service.FundListUnavailableError as exc:
+        # 名录不可用 != 无匹配：诚实 503，不返回空列表冒充搜不到。
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("", response_model=list[FundSummary])
@@ -17,10 +21,22 @@ def list_funds(
     q: str | None = Query(default=None, description="可选搜索关键词"),
     limit: int = Query(default=1000, ge=1, le=5000, description="返回数量上限"),
 ):
-    """返回基金列表。提供 q 时按代码/名称搜索，否则返回前 limit 条。"""
-    if q:
-        return fund_service.search(q)[:limit]
-    return fund_service.list_all()[:limit]
+    """返回基金列表。提供 q 时按代码/名称搜索，否则返回前 limit 条。
+
+    名录为空说明上游故障且无兜底快照，返回 503；空列表只表示
+    真实的无匹配，不得把故障伪装成空结果。
+    """
+    try:
+        if q:
+            return fund_service.search(q)[:limit]
+        funds = fund_service.list_all()
+    except fund_service.FundListUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not funds:
+        raise HTTPException(
+            status_code=503, detail="基金列表数据暂时不可用，请稍后重试"
+        )
+    return funds[:limit]
 
 
 @router.get("/rankings", response_model=list[FundSummary])
@@ -46,11 +62,14 @@ def recently_watched():
 
     不修改已有的 portfolio API。
     """
-    # 从 portfolio 获取活跃持仓的基金代码（去重，最多 6 个）
+    # 从 portfolio 获取活跃持仓的基金代码（去重，最多 6 个）。
+    # 持仓读取失败与"没有持仓"必须区分，不得用空列表掩盖故障。
     try:
         holdings = portfolio_service.list_holdings(include_sold=False)
-    except Exception:
-        holdings = []
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503, detail="持仓数据暂时不可用，请稍后重试"
+        ) from exc
 
     seen: set[str] = set()
     codes: list[str] = []
@@ -64,11 +83,18 @@ def recently_watched():
     if not codes:
         return []
 
-    # 从缓存基金列表匹配 FundSummary（已在启动时预热，TTL 1 小时）
+    # 从缓存基金列表匹配 FundSummary（已在启动时预热，TTL 1 小时）。
+    # 有持仓却拿不到名录时报 503，不装作"最近没关注任何基金"。
     try:
         all_funds = fund_service._load_fund_list()
-    except Exception:
-        return []
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503, detail="基金列表数据暂时不可用，请稍后重试"
+        ) from exc
+    if not all_funds:
+        raise HTTPException(
+            status_code=503, detail="基金列表数据暂时不可用，请稍后重试"
+        )
 
     code_set = set(codes)
     results = [f for f in all_funds if f.code in code_set]
@@ -102,10 +128,22 @@ def get_fund_nav_history(
     code: str,
     period: NavPeriod = Query(default=NavPeriod.ONE_YEAR, description="周期"),
 ):
-    """获取基金净值历史（用于折线图）。"""
+    """获取基金净值历史（用于折线图）。
+
+    上游取数失败/无可用净值时返回 503，不用空列表冒充"没有历史"
+    （上游空表无法区分代码不存在、暂无净值与脏数据全被丢弃，与
+    backtest/history-frequency 的既有 503 口径一致）；周期窗口内
+    无观测点仍是真实的空结果，照常返回 []。
+    """
     df = fund_service.nav_history(code)
     if df.empty:
-        return []
+        status = fund_service.last_nav_fetch_status(code.strip().upper())
+        detail = (
+            "基金净值数据暂时不可用，请稍后重试"
+            if status.get("status") == "failed"
+            else "未取到该基金的历史净值数据，请稍后重试"
+        )
+        raise HTTPException(status_code=503, detail=detail)
 
     from datetime import datetime, timedelta
 
@@ -127,7 +165,11 @@ def get_fund_nav_history(
 
     # nav 按单位净值展示（用户理解的"净值"就是它）；normalized 是业绩曲线，
     # 必须用累计净值，否则每次分红都会在曲线上画出一段不存在的下跌。
-    basis = fund_service.total_return_series(df).astype(float).values
+    try:
+        basis = fund_service.total_return_series(df).astype(float).values
+    except ValueError as exc:
+        # 累计净值缺失/不足是数据不可用，诚实 503，不冒成 500 或空图。
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     base = float(basis[0]) if basis[0] != 0 else 1.0
     points: list[NavPoint] = []
     for index, (_, row) in enumerate(df.iterrows()):

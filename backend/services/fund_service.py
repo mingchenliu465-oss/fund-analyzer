@@ -1793,6 +1793,10 @@ def search(query: str) -> list[FundSummary]:
     if not q:
         return []
     funds = _load_fund_list()
+    if not funds:
+        # 名录为空是上游故障（且无落盘兜底），不是"搜不到"：
+        # 抛错让 API 报 503，不得用空结果冒充无匹配。
+        raise FundListUnavailableError("基金列表数据暂时不可用，请稍后重试")
     return [f for f in funds if q in f.code.lower() or q in f.name.lower()][:20]
 
 
