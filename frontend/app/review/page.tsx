@@ -131,11 +131,11 @@ export default function ReviewPage() {
     if (worstHolding && worstHolding.profit_pct < 0) {
       insights.push({
         icon: Target,
-        title: "需关注",
-        content: `${worstHolding.fund_name} 亏损 ${Math.abs(worstHolding.profit_pct).toFixed(2)}%，建议评估是否继续持有或调整仓位。`,
+        title: "收益最低",
+        content: `${worstHolding.fund_name} 亏损 ${Math.abs(worstHolding.profit_pct).toFixed(2)}%，是当前持仓中收益率最低的一只。`,
       });
     }
-    // 估值缺失不能补零，否则部分市值会扭曲配置占比和投资建议。
+    // 估值缺失不能补零，否则部分市值会扭曲结构占比。
     const valuesComplete = activeHoldings.every(
       (h) => h.current_value != null && Number.isFinite(h.current_value)
     );
@@ -146,31 +146,18 @@ export default function ReviewPage() {
     if (totalValue == null || !valuesComplete || stockValue == null || bondValue == null) {
       insights.push({
         icon: Lightbulb,
-        title: "配置建议",
-        content: "估值不完整，暂不给出配置占比建议。",
+        title: "持仓结构",
+        content: "估值不完整，暂无法计算持仓结构占比。",
       });
     } else if (totalValue > 0) {
       const stockPct = (stockValue / totalValue) * 100;
       const bondPct = (bondValue / totalValue) * 100;
-      if (stockPct > 80) {
-        insights.push({
-          icon: Lightbulb,
-          title: "配置建议",
-          content: `权益类占比 ${stockPct.toFixed(0)}%，集中度较高。建议增加债券型基金至 20%-40% 以降低组合波动。`,
-        });
-      } else if (bondPct > 80) {
-        insights.push({
-          icon: Lightbulb,
-          title: "配置建议",
-          content: `固收类占比 ${bondPct.toFixed(0)}%，偏保守。如投资期限较长，可适度增加权益类配置提升长期收益。`,
-        });
-      } else {
-        insights.push({
-          icon: Lightbulb,
-          title: "配置建议",
-          content: `权益 ${stockPct.toFixed(0)}% / 固收 ${bondPct.toFixed(0)}%，配置较为均衡。坚持定投，定期再平衡。`,
-        });
-      }
+      // 只陈述当前持仓结构事实，不给出目标比例或调仓方向（产品红线）。
+      insights.push({
+        icon: Lightbulb,
+        title: "持仓结构",
+        content: `权益类占当前持仓市值 ${stockPct.toFixed(0)}%，固收类占 ${bondPct.toFixed(0)}%（其余为其他类型或未分类）。以上为当前结构描述，不构成投资建议。`,
+      });
     }
   }
 
@@ -221,7 +208,7 @@ export default function ReviewPage() {
             transition={{ duration: 0.6, delay: 0.05, ease: [0.23, 1, 0.32, 1] }}
             className="mt-2 text-muted-foreground"
           >
-            回顾投资表现，识别收益来源与改进空间
+            回顾历史收益、收益来源与持仓结构
           </motion.p>
         </section>
         <motion.div
@@ -233,7 +220,7 @@ export default function ReviewPage() {
           <Briefcase className="mx-auto mb-4 h-12 w-12 text-muted-foreground/30" />
           <h3 className="text-lg font-medium">暂无持仓数据</h3>
           <p className="mt-2 text-sm text-muted-foreground">
-            录入真实交易记录后，这里将展示你的投资收益、持仓分析和优化建议。
+            录入真实交易记录后，这里将展示你的历史收益与持仓结构分析。
           </p>
           <Link href="/portfolio" className="mt-4 inline-block">
             <Button className="h-10 rounded-xl">去录入持仓</Button>

@@ -58,7 +58,7 @@ const quickLinks = [
   {
     href: "/portfolio",
     title: "投资组合",
-    desc: "生成并跟踪资产配置",
+    desc: "记录并跟踪持仓结构",
     icon: PieChart,
   },
   {
@@ -70,7 +70,7 @@ const quickLinks = [
   {
     href: "/review",
     title: "投资复盘",
-    desc: "回顾收益与优化建议",
+    desc: "回顾历史收益与持仓结构",
     icon: FileText,
   },
 ];
@@ -190,7 +190,7 @@ export default function HomePage() {
               AI 基金投资分析助手
             </h1>
             <p className="mt-3 max-w-xl text-sm leading-relaxed text-muted-foreground">
-              专业、克制、优雅地理解基金表现。输入代码，快速获得业绩、风险与配置建议。
+              专业、克制、优雅地理解基金表现。输入代码，查看历史业绩、风险指标与数据说明。
             </p>
           </div>
           <div className="shrink-0 text-left sm:text-right">

@@ -302,11 +302,8 @@ export default function FundDetailPage() {
   const latestDrawdown = drawdownData.length ? drawdownData[drawdownData.length - 1].drawdown : fund.metrics.maxDrawdown;
   const recoveryStatus = latestDrawdown >= -0.005 ? "已修复" : latestDrawdown > fund.metrics.maxDrawdown + 0.01 ? "正在修复中" : "回撤中";
   const recoveryClass = recoveryStatus === "已修复" ? "text-positive" : "text-negative";
-  const diagnosis = fund.metrics.maxDrawdown <= -0.2
-    ? "历史波动较大，适合能承受明显回撤的长期投资者。"
-    : fund.metrics.maxDrawdown <= -0.1
-      ? "收益和波动较为均衡，建议结合持有期限观察。"
-      : "历史回撤相对温和，但仍需关注收益是否匹配预期。";
+  // 只陈述历史回撤事实，不判断适合哪类投资者（产品红线）。
+  const diagnosis = `样本期内历史最大回撤为 ${formatPercent(fund.metrics.maxDrawdown)}，年化波动率为 ${formatPercent(fund.metrics.volatility)}。不同统计区间的收益与回撤结果可能存在差异。`;
 
   const returnTone = (v: number | null) =>
     v == null ? "text-muted-foreground" : v >= 0 ? "text-positive" : "text-negative";

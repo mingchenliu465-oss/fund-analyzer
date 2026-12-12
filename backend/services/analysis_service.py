@@ -498,18 +498,18 @@ def commentary(code: str) -> AICommentary:
         elif ret_1y > 0:
             perf = f"{name} 近一年收益率 {ret_str}，收益偏保守。"
         elif ret_1y > -0.10:
-            perf = f"{name} 近一年收益率 {ret_str}，短期承压，需关注后续表现。"
+            perf = f"{name} 近一年收益率 {ret_str}，短期承压。"
         else:
-            perf = f"{name} 近一年收益率 {ret_str}，跌幅较大，建议审慎评估。"
+            perf = f"{name} 近一年收益率 {ret_str}，跌幅较大。"
 
     # ── 风险描述 ──
     risks = []
     if m.max_drawdown < -0.30:
         risks.append(f"最大回撤 {dd_str}，回撤幅度较大")
     elif m.max_drawdown < -0.10:
-        risks.append(f"最大回撤 {dd_str}，处于可接受范围")
+        risks.append(f"最大回撤 {dd_str}")
     else:
-        risks.append(f"最大回撤仅 {dd_str}，风险控制较好")
+        risks.append(f"最大回撤 {dd_str}")
 
     if m.volatility > 0.25:
         risks.append(f"年化波动率 {vol_str}，波动较高")
@@ -520,32 +520,30 @@ def commentary(code: str) -> AICommentary:
 
     risk_warning = "；".join(risks) + "。"
 
-    # ── 适合人群 ──
-    # 只依据**真实推导出来的风险等级**（其唯一输入是真实年化波动率）。
+    # ── 历史风险特征（字段名 suitable_for 为接口兼容保留）──
+    # 产品红线：不判断适合哪类投资者、不给仓位/定投/观望等行动建议，
+    # 只陈述由真实年化波动率推导的风险等级与历史指标事实。
     # 绝不使用 risk_score：它没有可复现定义，已一律不可用。
-    if m.risk_level == "高":
-        suitable_for = "适合风险承受能力较强、投资周期 3 年以上的积极型投资者。"
-    elif m.risk_level in ("中高", "中"):
-        suitable_for = "适合风险承受能力中等、投资周期 1-3 年的稳健型投资者。"
-    elif m.risk_level in ("中低", "低"):
-        suitable_for = "适合风险偏好较低、追求稳健收益的保守型投资者。"
+    if m.risk_level:
+        suitable_for = (
+            f"风险等级为「{m.risk_level}」（由年化波动率 {vol_str} 推导）；"
+            f"样本期内最大回撤 {dd_str}。以上为历史指标描述。"
+        )
     else:
-        suitable_for = "风险指标数据不足，无法给出适合人群建议。"
+        suitable_for = "风险指标数据不足，暂无法描述历史风险特征。"
 
-    # ── 配置建议 ──
-    if ftype == "货币型":
-        suggestion = "建议作为组合流动性缓冲，保留 3-6 个月生活费的仓位。"
-    elif ftype == "债券型":
-        suggestion = "适合作为组合底仓（建议占 30%-50%），与权益基金搭配可降低整体波动。"
+    # ── 指标说明（字段名 suggestion 为接口兼容保留）──
+    if ftype in ("货币型", "债券型"):
+        suggestion = f"该基金类型为{ftype}。上述指标基于历史净值计算，统计结果受样本区间及数据完整性影响。"
     elif m.sharpe is None:
         # 夏普无定义时不得套用"风险收益比较低"的判断 —— 那是算不出来的结论。
-        suggestion = "夏普比率无定义（收益序列方差为 0），无法给出风险调整后收益建议。"
+        suggestion = "夏普比率无定义（收益序列方差为 0），暂无法计算风险调整后收益。"
     elif m.sharpe > 0.5:
-        suggestion = f"Sharpe 比率 {sharpe_str}，风险调整后收益尚可。建议通过定投方式参与，避免单笔重仓。"
+        suggestion = f"Sharpe 比率 {sharpe_str}，风险调整后收益尚可（历史区间计算）。"
     elif m.sharpe > 0:
-        suggestion = f"Sharpe 比率 {sharpe_str}，风险调整后收益偏低。建议控制仓位在组合的 10%-20%。"
+        suggestion = f"Sharpe 比率 {sharpe_str}，风险调整后收益偏低（历史区间计算）。"
     else:
-        suggestion = "当前风险收益比较低，建议观望或仅少量配置。"
+        suggestion = f"Sharpe 比率 {sharpe_str}，风险收益比较低（历史区间计算）。"
 
     return AICommentary(
         performance=perf,
