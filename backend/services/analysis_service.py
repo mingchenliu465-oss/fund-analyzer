@@ -93,7 +93,11 @@ def statistics_audit(
     usable = frame.assign(_basis=basis)
     usable = usable[usable["_basis"].notna() & (usable["_basis"] > 0)]
     usable = usable.sort_values("净值日期").drop_duplicates("净值日期", keep="last")
-    returns = usable["_basis"].pct_change(fill_method=None).dropna()
+    # 正常周末间隔 3 天，春节长假可达 9～10 天，超过 10 个自然日才视为数据缺口。
+    max_gap_days = 10
+    across_gap = usable["净值日期"].dt.normalize().diff().dt.days > max_gap_days
+    excluded_count = int(across_gap.sum())
+    returns = usable["_basis"].pct_change(fill_method=None).mask(across_gap).dropna()
 
     outliers: list[ReturnOutlier] = []
     if len(returns) >= 5:
@@ -111,9 +115,15 @@ def statistics_audit(
 
     returns_array = returns.to_numpy(dtype=float)
     notes = [
-        "收益、异常标记和波动率均以累计净值为基准；异常点仅提示复核，未被删除或修正。",
+        "收益、异常标记和波动率均以累计净值为基准，收益不等同于分红再投资的精确总回报。",
+        "异常点仅提示复核，未被删除或修正。",
         "波动率区间使用确定性移动区块 Bootstrap（95% 置信水平），结果可复现。",
     ]
+    if excluded_count:
+        notes.append(
+            f"排除 {excluded_count} 个跨缺口收益，未计入波动率和异常标记"
+            f"（相邻有效净值间隔超过 {max_gap_days} 个自然日）。"
+        )
     volatility_ci = _bootstrap_volatility_ci(returns_array, upper)
     if volatility_ci is None:
         notes.append("有效日收益少于 20 个，暂不计算波动率置信区间。")

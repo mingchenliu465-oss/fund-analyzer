@@ -34,6 +34,33 @@ def test_audit_uses_cumulative_nav_and_only_flags_outliers():
     assert result.volatility_ci is not None
 
 
+def test_audit_excludes_returns_across_large_nav_gaps():
+    # 缺口两侧净值大幅跳变，排除跨期收益后仅剩 19 个有效日收益。
+    cumulative = list(np.linspace(1.0, 1.09, 10)) + list(np.linspace(2.20, 2.40, 11))
+    frame = _nav_frame(cumulative)
+    frame.loc[:9, "净值日期"] -= pd.Timedelta(days=14)
+    with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
+        result = analysis_service.statistics_audit("000001")
+
+    assert result.observations == 21
+    assert result.valid_returns == 19
+    assert not result.outliers
+    assert result.volatility_ci is None
+    assert any("排除 1 个跨缺口收益" in note for note in result.notes)
+
+
+def test_audit_keeps_weekend_and_ten_day_holiday_returns():
+    frame = _nav_frame([1.0, 1.01, 1.02])
+    monday = pd.Timestamp.now().normalize() - pd.offsets.Week(weekday=0)
+    friday = monday - pd.Timedelta(days=3)
+    frame["净值日期"] = [friday - pd.Timedelta(days=10), friday, monday]
+    with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
+        result = analysis_service.statistics_audit("000001")
+
+    assert result.valid_returns == 2
+    assert not any("跨缺口收益" in note for note in result.notes)
+
+
 def test_audit_is_reproducible_and_reports_insufficient_history():
     frame = _nav_frame(list(np.linspace(1.0, 1.10, 25)))
     with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
