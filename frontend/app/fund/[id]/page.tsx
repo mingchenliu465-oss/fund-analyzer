@@ -32,6 +32,8 @@ import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
 import { DataFreshnessBadge, FundDataNotes } from "@/components/data-freshness";
+import { MetricEvidenceDetails } from "@/components/metric-evidence";
+import { fundDetailEvidence, type MetricEvidence } from "@/components/metric-evidence-logic";
 import { FundSearchError } from "@/components/fund-search-error";
 import { FundCommentarySection } from "@/components/fund-commentary";
 import {
@@ -523,11 +525,11 @@ export default function FundDetailPage() {
         <QuoteCell label="日收益" value={formatPercent(fund.returns.daily)} tone={returnTone(fund.returns.daily)} note={fund.returns.daily == null ? "数据不足" : undefined} />
         <QuoteCell label="周收益" value={formatPercent(fund.returns.weekly)} tone={returnTone(fund.returns.weekly)} note={fund.returns.weekly == null ? "数据不足" : undefined} />
         <QuoteCell label="月收益" value={formatPercent(fund.returns.monthly)} tone={returnTone(fund.returns.monthly)} note={fund.returns.monthly == null ? "数据不足" : undefined} />
-        <QuoteCell label="近一年收益" value={formatPercent(fund.returns.yearly)} tone={returnTone(fund.returns.yearly)} note={fund.returns.yearly == null ? "历史不足一年" : "近 12 个月"} />
+        <QuoteCell label="近一年收益" value={formatPercent(fund.returns.yearly)} tone={returnTone(fund.returns.yearly)} note={fund.returns.yearly == null ? "历史不足一年" : "近 12 个月"} evidence={fundDetailEvidence(fund, "yearlyReturn")} />
         <QuoteCell label="回撤修复" value={recoveryStatus} tone={recoveryClass} note="按最近净值与历史高点" />
-        <QuoteCell label="最大回撤" value={formatPercent(fund.metrics.maxDrawdown)} tone="text-negative" note="成立以来极端情况" />
-        <QuoteCell label="夏普比率" value={formatRatio(fund.metrics.sharpe)} note="风险调整后收益" />
-        <QuoteCell label="波动率" value={formatPercent(fund.metrics.volatility)} note="年度波动幅度" />
+        <QuoteCell label="最大回撤" value={formatPercent(fund.metrics.maxDrawdown)} tone="text-negative" note="样本期极端情况" evidence={fundDetailEvidence(fund, "maxDrawdown")} />
+        <QuoteCell label="夏普比率" value={formatRatio(fund.metrics.sharpe)} note="风险调整后收益" evidence={fundDetailEvidence(fund, "sharpe")} />
+        <QuoteCell label="波动率" value={formatPercent(fund.metrics.volatility)} note="年度波动幅度" evidence={fundDetailEvidence(fund, "volatility")} />
       </section>
 
       {/* 基本资料 */}
@@ -1022,17 +1024,21 @@ function QuoteCell({
   value,
   tone,
   note,
+  evidence,
 }: {
   label: string;
   value: string;
   tone?: string;
   note?: string;
+  /** 有后端数据支撑的关键指标可展开计算依据（结果/区间/样本/口径/注意）。 */
+  evidence?: MetricEvidence;
 }) {
   return (
     <div className="bg-background px-3 py-3.5">
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className={`mt-1 text-lg font-semibold tabular-nums ${tone ?? ""}`}>{value}</div>
       {note && <div className="mt-0.5 text-[11px] text-muted-foreground">{note}</div>}
+      {evidence && <MetricEvidenceDetails evidence={evidence} />}
     </div>
   );
 }

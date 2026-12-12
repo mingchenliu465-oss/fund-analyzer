@@ -31,6 +31,11 @@ import {
   escapeCsvCell,
 } from "@/services/fund";
 import { buildCompareChart } from "./compare-chart";
+import { MetricEvidenceDetails } from "@/components/metric-evidence";
+import {
+  fundDetailEvidence,
+  type DetailMetricKind,
+} from "@/components/metric-evidence-logic";
 
 const COLORS = ["#0071e3", "#ff3b30", "#00a550", "#ff9500", "#af52de", "#5856d6"];
 
@@ -185,7 +190,10 @@ export default function ComparePage() {
     label: string,
     getValue: (detail: FundDetail) => string | number | null | undefined,
     format?: (value: number) => string,
-    signed = false
+    signed = false,
+    // 有后端数据支撑的关键指标可展开计算依据；各基金样本区间可能不同，
+    // 依据卡逐只披露统计区间/样本，避免把不同口径数字直接相比。
+    evidenceKind?: DetailMetricKind
   ) => ({
     label,
     cells: funds.map((fund) => {
@@ -208,6 +216,10 @@ export default function ComparePage() {
                 ? "text-negative"
                 : ""
             : "",
+        evidence:
+          evidenceKind && fund.detail
+            ? fundDetailEvidence(fund.detail, evidenceKind)
+            : null,
       };
     }),
   });
@@ -221,10 +233,10 @@ export default function ComparePage() {
     metricRow("日收益", (d) => d.returns?.daily, formatPercent, true),
     metricRow("周收益", (d) => d.returns?.weekly, formatPercent, true),
     metricRow("月收益", (d) => d.returns?.monthly, formatPercent, true),
-    metricRow("年收益", (d) => d.returns?.yearly, formatPercent, true),
-    metricRow("最大回撤", (d) => d.metrics?.maxDrawdown, formatPercent, true),
-    metricRow("波动率", (d) => d.metrics?.volatility, formatPercent),
-    metricRow("夏普比率", (d) => d.metrics?.sharpe, (v) => v.toFixed(2)),
+    metricRow("年收益", (d) => d.returns?.yearly, formatPercent, true, "yearlyReturn"),
+    metricRow("最大回撤", (d) => d.metrics?.maxDrawdown, formatPercent, true, "maxDrawdown"),
+    metricRow("波动率", (d) => d.metrics?.volatility, formatPercent, false, "volatility"),
+    metricRow("夏普比率", (d) => d.metrics?.sharpe, (v) => v.toFixed(2), false, "sharpe"),
     metricRow("风险等级", (d) => d.riskLevel),
     metricRow("规模", (d) => d.size),
   ];
@@ -525,6 +537,9 @@ export default function ComparePage() {
                           )
                         ) : (
                           <span className="text-muted-foreground">不可用</span>
+                        )}
+                        {cell.evidence && (
+                          <MetricEvidenceDetails evidence={cell.evidence} />
                         )}
                       </td>
                     ))}

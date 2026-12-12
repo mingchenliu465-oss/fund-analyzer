@@ -35,6 +35,10 @@ export interface FundReturns {
   weekly: number | null;
   monthly: number | null;
   yearly: number | null;
+  /** 近一年收益实际起止观测日（起点为约 365 天前目标日之前最近观测）；
+   * yearly 不可用或旧接口无此字段时为 null/缺失，显示未知不反推。 */
+  yearlyStartDate?: string | null;
+  yearlyEndDate?: string | null;
 }
 
 export interface FundMetrics {
@@ -54,6 +58,16 @@ export interface FundMetrics {
   beta: number | null;
   sortino: number | null;
   informationRatio: number | null;
+  // ── 计算依据（后端与指标同一次计算产出；旧接口/旧快照缺失时显示未知）──
+  /** 指标样本的净值观测数（详情页为全部可用历史）。 */
+  observations?: number | null;
+  /** 剔除跨缺口多日收益后的单日收益样本数（波动率/夏普实际样本）。 */
+  dailyReturnSamples?: number | null;
+  dataStart?: string | null;
+  dataEnd?: string | null;
+  /** 无回撤或日期缺失时为 null，不编造峰谷日。 */
+  maxDrawdownPeakDate?: string | null;
+  maxDrawdownTroughDate?: string | null;
 }
 
 export interface Sector {
@@ -1032,6 +1046,9 @@ export interface ComparisonMetrics {
   annualized_volatility: number | null;
   volatility_sample_count: number;
   max_drawdown: number;
+  /** 与 max_drawdown 同一次计算的峰谷日期；无回撤/旧接口缺失时为 null/缺失。 */
+  max_drawdown_peak_date?: string | null;
+  max_drawdown_trough_date?: string | null;
 }
 
 export interface DrawdownEpisode {

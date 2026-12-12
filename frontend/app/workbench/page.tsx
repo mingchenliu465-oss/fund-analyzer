@@ -41,6 +41,11 @@ import {
   requestedIntervalLabel,
 } from "./workbench-logic";
 import { WorkbenchNotes } from "./notes";
+import { MetricEvidenceDetails } from "@/components/metric-evidence";
+import {
+  comparisonEvidence,
+  type ComparisonMetricKind,
+} from "@/components/metric-evidence-logic";
 import { noteStorageKey } from "./notes-logic";
 
 /** 线条配色沿用全局变量语义（前景/红/警告/绿），图例标明每条线是哪只基金。 */
@@ -166,20 +171,46 @@ function WorkbenchInner() {
 
   const metricCell = (
     fund: ComparisonFund,
+    kind: ComparisonMetricKind,
     pick: (m: NonNullable<ComparisonFund["metrics"]>) => number | null,
     unavailableText = "不可用"
   ) => {
+    // 每个指标都可展开计算依据（结果/共同区间/样本/口径/注意）；
+    // 不可用/不可比时依据卡明说状态，不补零。result 存在时才渲染本表。
+    const evidence = result ? (
+      <MetricEvidenceDetails evidence={comparisonEvidence(result, fund, kind)} />
+    ) : null;
     if (fund.status === "unavailable") {
-      return <span className="text-muted-foreground">不可用</span>;
+      return (
+        <>
+          <span className="text-muted-foreground">不可用</span>
+          {evidence}
+        </>
+      );
     }
     if (!fund.metrics) {
-      return <span className="text-muted-foreground">未计算（不可比）</span>;
+      return (
+        <>
+          <span className="text-muted-foreground">未计算（不可比）</span>
+          {evidence}
+        </>
+      );
     }
     const value = pick(fund.metrics);
     if (value == null) {
-      return <span className="text-muted-foreground">{unavailableText}</span>;
+      return (
+        <>
+          <span className="text-muted-foreground">{unavailableText}</span>
+          {evidence}
+        </>
+      );
     }
-    return <span className={toneClass(value)}>{formatMetricPercent(value)}</span>;
+    return (
+      <>
+        <span className={toneClass(value)}>{formatMetricPercent(value)}</span>
+        {evidence}
+      </>
+    );
   };
 
   return (
@@ -568,7 +599,7 @@ function WorkbenchInner() {
                     <td className="py-2.5 pr-3">区间总收益（分红再投资）</td>
                     {result.funds.map((fund) => (
                       <td key={fund.code} className="py-2.5 pr-3">
-                        {metricCell(fund, (m) => m.total_return)}
+                        {metricCell(fund, "totalReturn", (m) => m.total_return)}
                       </td>
                     ))}
                   </tr>
@@ -576,7 +607,7 @@ function WorkbenchInner() {
                     <td className="py-2.5 pr-3">年化收益</td>
                     {result.funds.map((fund) => (
                       <td key={fund.code} className="py-2.5 pr-3">
-                        {metricCell(fund, (m) => m.annualized_return)}
+                        {metricCell(fund, "annualizedReturn", (m) => m.annualized_return)}
                       </td>
                     ))}
                   </tr>
@@ -586,6 +617,7 @@ function WorkbenchInner() {
                       <td key={fund.code} className="py-2.5 pr-3">
                         {metricCell(
                           fund,
+                          "annualizedVolatility",
                           (m) => m.annualized_volatility,
                           fund.metrics
                             ? `不可用（单日样本 ${fund.metrics.volatility_sample_count} 个，不足 2 个）`
@@ -603,7 +635,7 @@ function WorkbenchInner() {
                     <td className="py-2.5 pr-3">最大回撤</td>
                     {result.funds.map((fund) => (
                       <td key={fund.code} className="py-2.5 pr-3">
-                        {metricCell(fund, (m) => m.max_drawdown)}
+                        {metricCell(fund, "maxDrawdown", (m) => m.max_drawdown)}
                       </td>
                     ))}
                   </tr>
