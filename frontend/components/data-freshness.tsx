@@ -144,6 +144,40 @@ export function provenanceRowText(item: DataProvenanceItem): string {
   return parts.join("；");
 }
 
+// 统计诊断窗口天数与后端 models/market.py PERIOD_DAYS 一致。
+// statisticsAudit 按页面所选 period 请求（默认日K=近60天），
+// 与上方全历史指标样本不是一回事，文案必须标明窗口。
+const PERIOD_WINDOW_DAYS = new Map<string, number>([
+  ["日K", 60],
+  ["周K", 180],
+  ["月K", 730],
+  ["年K", 1825],
+  ["5D", 7],
+  ["10D", 14],
+  ["20D", 30],
+  ["1M", 30],
+  ["3M", 90],
+  ["6M", 180],
+  ["1Y", 365],
+  ["3Y", 1095],
+]);
+
+export function sampleLimitText(
+  statisticsAudit?: Pick<
+    FundStatisticsAudit,
+    "period" | "observations" | "dataStart" | "dataEnd"
+  > | null,
+): string {
+  if (!statisticsAudit) {
+    return "历史统计受样本长度与数据缺失影响；样本不足的指标会显示为数据不足，不代表未来表现。";
+  }
+  const { period, observations, dataStart, dataEnd } = statisticsAudit;
+  const days = PERIOD_WINDOW_DAYS.get(period ?? "");
+  const windowLabel = days === undefined ? "窗口未知" : `${period}，近${days}天`;
+  const range = dataStart && dataEnd ? `（${dataStart} 至 ${dataEnd}）` : "";
+  return `所选周期窗口内的统计诊断样本（${windowLabel}）：净值观测 ${observations} 条${range}。这不是上方全历史指标（如最大回撤、波动率）的计算样本。历史统计受样本长度与数据缺失影响，不代表未来表现。`;
+}
+
 /**
  * 基金详情页「数据说明」：按模块细分来源/抓取时间/数据截至，
  * 外加新鲜度、口径与样本限制。只展示接口真实提供的字段；
@@ -217,13 +251,7 @@ export function FundDataNotes({
         ]),
     {
       label: "样本限制",
-      value: statisticsAudit
-        ? `净值观测 ${statisticsAudit.observations} 条${
-            statisticsAudit.dataStart && statisticsAudit.dataEnd
-              ? `（${statisticsAudit.dataStart} 至 ${statisticsAudit.dataEnd}）`
-              : ""
-          }；历史统计受样本长度与数据缺失影响，不代表未来表现。`
-        : "历史统计受样本长度与数据缺失影响；样本不足的指标会显示为数据不足，不代表未来表现。",
+      value: sampleLimitText(statisticsAudit),
     },
   ];
 
