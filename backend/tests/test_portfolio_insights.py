@@ -1,4 +1,37 @@
+from types import SimpleNamespace
+
+import pytest
+
 from services import portfolio_service
+
+
+@pytest.mark.parametrize(
+    ("codes", "status", "unavailable_count"),
+    [
+        ([], "empty", 0),
+        (["A"], "complete", 0),
+        (["A", "B"], "partial", 1),
+        (["B", "C"], "unavailable", 2),
+    ],
+)
+def test_attribution_counts_unavailable_holdings(monkeypatch, codes, status, unavailable_count):
+    holdings = [
+        SimpleNamespace(fund_code=code, fund_name=f"基金 {code}", fund_type="股票型", shares=100.0)
+        for code in codes
+    ]
+    monkeypatch.setattr(portfolio_service, "list_holdings", lambda include_sold: holdings)
+    monkeypatch.setattr(portfolio_service.fund_service, "_load_fund_list", lambda: [])
+    monkeypatch.setattr(portfolio_service.fund_service, "_is_etf_code", lambda code: False)
+    monkeypatch.setattr(
+        portfolio_service,
+        "_open_fund_nav_change",
+        lambda code: (1.01, 1.0, 1.0) if code == "A" else (None, None, None),
+    )
+
+    summary = portfolio_service.attribution()["summary"]
+
+    assert summary["status"] == status
+    assert summary["unavailable_count"] == unavailable_count
 
 
 def test_insights_explains_return_and_marks_missing_market_data(monkeypatch):
@@ -50,6 +83,113 @@ def test_insights_explains_return_and_marks_missing_market_data(monkeypatch):
     assert all(item["return_method"] == "modified_dietz" for item in result["market_comparison"])
     assert all("指数" in item["reason"] for item in result["market_comparison"])
     assert result["history"]["trend"] == "上升"
+
+
+def _insights_with_attribution(monkeypatch, attribution_result, *, index_return=None):
+    monkeypatch.setattr(portfolio_service, "portfolio_summary", lambda: object())
+    monkeypatch.setattr(portfolio_service, "attribution", lambda: attribution_result)
+    points = [
+        {"date": f"2026-09-{day:02d}", "total_value": 1000 + day, "total_cost": 1000, "profit": day}
+        for day in range(1, 7)
+    ]
+    monkeypatch.setattr(portfolio_service, "_load_history_and_cash_flows", lambda period: (points, []))
+    monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", []))
+
+    def fetch_index_return(code, start_date, end_date):
+        if index_return is None:
+            return None
+        return {"start_date": start_date, "end_date": end_date, "return_pct": index_return}
+
+    monkeypatch.setattr(portfolio_service, "_fetch_index_return", fetch_index_return)
+    return portfolio_service.insights("1M")
+
+
+def test_insights_all_nav_unavailable(monkeypatch):
+    result = _insights_with_attribution(
+        monkeypatch,
+        {
+            "today_return": None,
+            "today_return_pct": None,
+            "contributions": [],
+            "summary": {"status": "unavailable", "unavailable_count": 2},
+        },
+    )
+
+    headline = result["headline"]
+    assert result["data_status"] == headline["data_status"] == "unavailable"
+    assert headline["today_return"] is None
+    assert headline["today_return_pct"] is None
+    assert "暂无持仓" not in headline["sentence"]
+    assert "净值不可用" in headline["sentence"]
+    assert "未计算今日收益" in headline["sentence"]
+    assert result["return_explanation"]["stale_count"] == 2
+    assert result["risk"]["concentration_level"] == "不可用"
+    assert any("净值不可用" in note and "配置" in note and "集中度" in note for note in result["risk"]["notes"])
+    facts = {item["key"]: item["value"] for item in result["review_context"]}
+    assert facts["today_return"] == facts["today_return_pct"] == "不可用"
+
+
+def test_insights_partial_nav_with_ready_history_and_market(monkeypatch):
+    result = _insights_with_attribution(
+        monkeypatch,
+        {
+            "today_return": 12.5,
+            "today_return_pct": 0.42,
+            "contributions": [
+                {
+                    "fund_code": "A",
+                    "fund_name": "基金 A",
+                    "fund_type": "股票型",
+                    "current_value": 1000.0,
+                    "contribution": 12.5,
+                    "nav_stale": False,
+                }
+            ],
+            "summary": {"status": "partial", "unavailable_count": 1},
+        },
+        index_return=0.5,
+    )
+
+    assert result["history"]["data_sufficiency"] == "ready"
+    assert any(item["available"] for item in result["market_comparison"])
+    headline = result["headline"]
+    assert result["data_status"] == headline["data_status"] == "partial"
+    assert result["return_explanation"]["stale_count"] == 1
+    assert headline["today_return"] == 12.5
+    assert headline["today_return_pct"] == 0.42
+    assert "上涨" in headline["sentence"]
+    assert "部分持仓净值不可用" in headline["sentence"]
+    assert "未计入" in headline["sentence"]
+    assert any("仅覆盖净值可用" in note for note in result["risk"]["notes"])
+
+
+def test_insights_empty_portfolio(monkeypatch):
+    result = _insights_with_attribution(
+        monkeypatch,
+        {
+            "today_return": 0.0,
+            "today_return_pct": 0.0,
+            "contributions": [],
+            "summary": {"status": "empty", "unavailable_count": 0},
+        },
+    )
+
+    headline = result["headline"]
+    assert result["data_status"] == headline["data_status"] == "empty"
+    assert "暂无持仓" in headline["sentence"]
+    assert headline["today_return"] == headline["today_return_pct"] == 0.0
+    assert result["return_explanation"]["stale_count"] == 0
+
+
+def test_insights_preserves_missing_returns_without_summary(monkeypatch):
+    result = _insights_with_attribution(
+        monkeypatch,
+        {"today_return": None, "today_return_pct": None, "contributions": []},
+    )
+
+    assert result["data_status"] == "empty"
+    assert result["headline"]["today_return"] is None
+    assert result["headline"]["today_return_pct"] is None
 
 
 def test_history_marks_large_change_after_enough_snapshots():

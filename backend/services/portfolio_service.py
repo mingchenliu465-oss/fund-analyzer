@@ -814,6 +814,7 @@ def attribution() -> dict:
         "today_return": 0.0,
         "today_return_pct": 0.0,
         "holding_count": 0,
+        "unavailable_count": 0,
         "has_stale_nav": False,
         "gainers_count": 0,
         "losers_count": 0,
@@ -907,6 +908,7 @@ def attribution() -> dict:
                 **empty_summary,
                 "status": "unavailable",
                 "holding_count": len(holdings),
+                "unavailable_count": unavailable_count,
                 "has_stale_nav": unavailable_count > 0,
                 "total_assets": None,
                 "today_return": None,
@@ -957,6 +959,7 @@ def attribution() -> dict:
         "today_return": today_return,
         "today_return_pct": today_return_pct,
         "holding_count": len(contributions),
+        "unavailable_count": unavailable_count,
         "gainers_count": len(gainers),
         "losers_count": len(losers),
         "top_gainer_name": gainers[0]["fund_name"] if gainers else None,
@@ -1592,26 +1595,34 @@ def insights(period: str = "1M") -> dict:
     summary = portfolio_summary()
     attribution_result = attribution()
     contributions = attribution_result.get("contributions", [])
+    attribution_summary = attribution_result.get("summary") or {}
+    attribution_status = attribution_summary.get("status", "complete" if contributions else "empty")
+    stale_count = attribution_summary.get("unavailable_count", 0)
+    data_status = "ready" if attribution_status == "complete" else attribution_status
     active_values = {c["fund_code"]: float(c.get("current_value", 0) or 0) for c in contributions}
     total_value = sum(active_values.values())
 
     top_gainers = [c for c in contributions if c.get("contribution", 0) > 0][:3]
     top_draggers = [c for c in reversed(contributions) if c.get("contribution", 0) < 0][:3]
-    stale_count = sum(1 for c in contributions if c.get("nav_stale"))
-    today_return = float(attribution_result.get("today_return", 0) or 0)
-    today_return_pct = float(attribution_result.get("today_return_pct", 0) or 0)
-    if not contributions:
+    raw_return = attribution_result.get("today_return", 0.0)
+    raw_return_pct = attribution_result.get("today_return_pct", 0.0)
+    today_return = float(raw_return) if raw_return is not None else None
+    today_return_pct = float(raw_return_pct) if raw_return_pct is not None else None
+    if attribution_status == "empty":
         sentence = "暂无持仓，录入真实交易后即可生成组合洞察。"
-        data_status = "empty"
+    elif attribution_status == "unavailable":
+        today_return = today_return_pct = None
+        sentence = "全部持仓净值不可用，未计算今日收益。"
+    elif today_return is None:
+        sentence = "今日组合收益不可用。"
     elif today_return > 0:
         sentence = f"今天组合上涨 ¥{today_return:,.2f}，主要由 {top_gainers[0]['fund_name']} 贡献。" if top_gainers else "今天组合小幅上涨。"
-        data_status = "partial" if stale_count else "ready"
     elif today_return < 0:
         sentence = f"今天组合下跌 ¥{abs(today_return):,.2f}，主要拖累来自 {top_draggers[0]['fund_name']}。" if top_draggers else "今天组合小幅下跌。"
-        data_status = "partial" if stale_count else "ready"
     else:
         sentence = "今天组合基本持平，暂无明显的收益来源。"
-        data_status = "partial" if stale_count else "ready"
+    if attribution_status == "partial":
+        sentence += "部分持仓净值不可用，未计入今日收益。"
 
     allocation_map: dict[str, dict[str, float]] = {}
     for c in contributions:
@@ -1636,7 +1647,9 @@ def insights(period: str = "1M") -> dict:
     weights = [value / total_value for value in active_values.values()] if total_value else []
     hhi = round(sum(weight * weight for weight in weights) * 10000, 2) if weights else 0.0
     max_weight = max_value / total_value * 100 if total_value else 0.0
-    if not weights:
+    if attribution_status == "unavailable":
+        concentration_level = "不可用"
+    elif not weights:
         concentration_level = "暂无"
     elif hhi >= 2500 or max_weight >= 50:
         concentration_level = "高"
@@ -1646,14 +1659,18 @@ def insights(period: str = "1M") -> dict:
         concentration_level = "低"
     overlap_status, overlap_pairs = _build_overlap_pairs(active_values)
     risk_notes = []
-    if max_weight >= 40:
+    if attribution_status == "unavailable":
+        risk_notes.append("持仓净值不可用，无法判断资产配置和集中度。")
+    elif attribution_status == "partial":
+        risk_notes.append("资产配置和集中度仅覆盖净值可用的持仓。")
+        if max_weight >= 40:
+            risk_notes.append(f"在净值可用的持仓中，最大持仓占比 {max_weight:.1f}%。")
+    elif max_weight >= 40:
         risk_notes.append(f"最大持仓占比 {max_weight:.1f}%，组合对单只基金依赖较高。")
     if overlap_status == "period_mismatch":
         risk_notes.append("持仓基金的最新报告期不一致，无法跨期比较底层重叠（未输出任何推测值）。")
     elif overlap_status != "available":
         risk_notes.append("暂未取得至少两只基金的真实季报十大持仓，无法可靠判断底层重叠。")
-    if stale_count:
-        risk_notes.append("部分基金净值待更新，收益归因可能不完整。")
 
     try:
         history_points, records = _load_history_and_cash_flows(period)
@@ -1702,13 +1719,13 @@ def insights(period: str = "1M") -> dict:
             })
 
     review_context = [
-        {"key": "today_return", "label": "今日组合收益", "value": f"{today_return:+.2f}", "source": "portfolio.attribution"},
-        {"key": "today_return_pct", "label": "今日组合收益率", "value": f"{today_return_pct:+.2f}%", "source": "portfolio.attribution"},
+        {"key": "today_return", "label": "今日组合收益", "value": f"{today_return:+.2f}" if today_return is not None else "不可用", "source": "portfolio.attribution"},
+        {"key": "today_return_pct", "label": "今日组合收益率", "value": f"{today_return_pct:+.2f}%" if today_return_pct is not None else "不可用", "source": "portfolio.attribution"},
         {"key": "concentration_level", "label": "集中度等级", "value": concentration_level, "source": "portfolio.holdings"},
         {"key": "history_trend", "label": "快照趋势", "value": history["trend"], "source": "portfolio.snapshots"},
     ]
 
-    if data_status != "empty" and (
+    if data_status == "ready" and (
         stale_count
         or history["data_sufficiency"] != "ready"
         or not any(item["available"] for item in market_results)
@@ -1720,8 +1737,8 @@ def insights(period: str = "1M") -> dict:
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "data_status": data_status,
         "headline": {
-            "today_return": round(today_return, 2),
-            "today_return_pct": round(today_return_pct, 2),
+            "today_return": round(today_return, 2) if today_return is not None else None,
+            "today_return_pct": round(today_return_pct, 2) if today_return_pct is not None else None,
             "sentence": sentence,
             "data_status": data_status,
         },

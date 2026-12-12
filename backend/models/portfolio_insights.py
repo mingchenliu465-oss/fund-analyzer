@@ -9,8 +9,8 @@ from pydantic import BaseModel, Field
 
 
 class InsightHeadline(BaseModel):
-    today_return: float = 0.0
-    today_return_pct: float = 0.0
+    today_return: float | None = 0.0
+    today_return_pct: float | None = 0.0
     sentence: str = "暂无持仓，无法生成组合洞察。"
     data_status: str = "empty"
 
