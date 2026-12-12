@@ -190,3 +190,46 @@ def test_signal_on_final_day_produces_no_trade():
     )
     assert trades == []
     assert (equity == INITIAL_CASH).all()
+
+
+def test_trade_positional_args_keep_sell_date_semantics():
+    """旧版五位置参数构造：第五个是 sell_date，不得被 signal_date 吞掉。"""
+    from services.backtest_service import Trade
+
+    buy = pd.Timestamp("2026-01-05")
+    sell = pd.Timestamp("2026-07-05")
+    trade = Trade(buy, 1.0, 100.0, 1.0, sell)
+    assert trade.sell_date == sell
+    assert trade.signal_date is None
+    assert trade.to_dict()["open"] is False
+
+
+def test_signal_on_sell_day_reenters_next_day():
+    """到期卖出日收盘满足回撤阈值：当日产生信号、次日成交重新入场。
+
+    禁止的是同日卖出又买入；次日成交机制已保证，卖出日禁止产生
+    信号会把重新入场无谓推迟到卖出后第二个交易日（次日反弹即错过）。
+    """
+    # 信号 302、买入 303（1.80），持有 1 个月到期卖出；构造卖出日
+    # 净值跌回 1.80（相对窗口高点 2.00 回撤 10%），次日反弹 1.98。
+    values = [2.00] * 302 + [1.80, 1.80] + [2.00] * 60 + [1.98] * 60
+    nav = _series(values)
+    # 先跑一遍定位卖出日，再把卖出日净值压到 1.80、次日 1.98。
+    _, trades = simulate_strategy(
+        nav, threshold=0.10, hold=relativedelta(months=1), fees=FEES,
+        eval_start_idx=250,
+    )
+    sell_day = trades[0].sell_date
+    sell_idx = nav.index.get_loc(sell_day)
+    values[sell_idx] = 1.80
+    values[sell_idx + 1] = 1.98
+    nav = _series(values)
+    _, trades = simulate_strategy(
+        nav, threshold=0.10, hold=relativedelta(months=1), fees=FEES,
+        eval_start_idx=250,
+    )
+    assert len(trades) >= 2
+    assert trades[0].sell_date == sell_day
+    assert trades[1].signal_date == sell_day
+    assert trades[1].buy_date == nav.index[sell_idx + 1]
+    assert trades[1].buy_nav == pytest.approx(1.98)

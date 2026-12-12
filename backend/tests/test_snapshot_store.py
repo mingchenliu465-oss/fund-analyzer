@@ -144,7 +144,7 @@ def test_save_upsert_only_newer_capture_overwrites(monkeypatch):
 
     conn = _FakeConn()
     monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "test-db"))
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
     captured = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
     snapshot_store.save("rankings", {"items": []}, captured_at=captured)
 
@@ -170,7 +170,7 @@ def test_load_all_prefers_captured_at_as_generation_time(monkeypatch):
         ("holdings:000001", {"items": []}, written, None),  # 旧行无 captured_at
     ])
     monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "test-db"))
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
     data = snapshot_store.load_all()
     assert data["rankings"]["updated_at"] == captured.isoformat()
     assert data["rankings"]["captured_at"] == captured.isoformat()
@@ -189,7 +189,7 @@ def test_schema_ensure_is_per_database_across_rotation(monkeypatch):
     被跳过，读写因缺列/缺表静默失败直到进程重启。
     """
     old_conn, new_conn = _FakeConn(), _FakeConn()
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
     current = {"conn": old_conn, "key": "db-old"}
     monkeypatch.setattr(
         snapshot_store, "_connect", lambda: (current["conn"], current["key"])
@@ -209,7 +209,7 @@ def test_schema_ensure_is_per_database_across_rotation(monkeypatch):
 def test_schema_ensure_reruns_after_failure_same_database(monkeypatch):
     """同一连接串背后的库被重建：一次失败后标记失效，下次重新补列自愈。"""
     conn = _FakeConn()
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
     monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "db-1"))
     snapshot_store.save("rankings", {"items": []})
     assert _ddl_count(conn) == 1
@@ -233,9 +233,92 @@ def test_schema_ensure_reruns_after_failure_same_database(monkeypatch):
 def test_load_all_commits_ddl_before_marking_ready(monkeypatch):
     """load 路径建表/补列必须提交：否则关连接回滚 DDL 却已标记就绪。"""
     conn = _FakeConn(rows=[])
-    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", set())
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
     monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "db-load"))
     assert snapshot_store.load_all() == {}
     assert _ddl_count(conn) == 1
     assert conn.committed
     assert "db-load" in snapshot_store._SCHEMA_READY_KEYS
+
+
+def test_stale_failure_does_not_clear_new_schema_token(monkeypatch):
+    """并发失败的延迟失效不得清掉后来重新确保成功的就绪标记。"""
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
+    conn = _FakeConn()
+    cur = conn.cursor()
+    old_token = snapshot_store._ensure_schema(cur, conn, "db-x")
+    # 请求 A 失败失效旧版，请求 C 重新确保得到新版。
+    snapshot_store._invalidate_schema("db-x", old_token)
+    new_token = snapshot_store._ensure_schema(cur, conn, "db-x")
+    assert new_token is not old_token
+    # 请求 B 的延迟失败仍拿着旧版令牌：不得误清新版。
+    snapshot_store._invalidate_schema("db-x", old_token)
+    assert snapshot_store._SCHEMA_READY_KEYS["db-x"] is new_token
+
+
+def test_ddl_commit_failure_leaves_no_ready_mark_and_reruns(monkeypatch):
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
+
+    class CommitFailConn(_FakeConn):
+        def __init__(self):
+            super().__init__()
+            self.fail_commit = True
+            self.ready_during_commit = None
+
+        def commit(self):
+            if self.ready_during_commit is None:
+                self.ready_during_commit = (
+                    "db-y" in snapshot_store._SCHEMA_READY_KEYS
+                )
+            if self.fail_commit:
+                self.fail_commit = False
+                raise RuntimeError("commit failed")
+            self.committed = True
+
+    conn = CommitFailConn()
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: (conn, "db-y"))
+    snapshot_store.save("rankings", {"items": []})  # DDL 提交失败被吞
+    assert "db-y" not in snapshot_store._SCHEMA_READY_KEYS
+    snapshot_store.save("rankings", {"items": []})  # 重跑 DDL 并成功
+    assert _ddl_count(conn) == 2
+    assert "db-y" in snapshot_store._SCHEMA_READY_KEYS
+    # 提交执行期间尚未标记就绪（顺序锁定，不只是最终状态）。
+    assert conn.ready_during_commit is False
+
+
+def test_schema_ensure_one_database_does_not_block_another(monkeypatch):
+    """库 A 补列阻塞时，已就绪的库 B 应能立即通过 schema 检查。"""
+    import threading
+
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY_KEYS", {})
+    ready_conn = _FakeConn()
+    snapshot_store._ensure_schema(ready_conn.cursor(), ready_conn, "db-ready")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingCursor(_FakeCursor):
+        def execute(self, sql, params=None):
+            if "CREATE TABLE" in sql:
+                entered.set()
+                release.wait(timeout=5)
+            return super().execute(sql, params)
+
+    blocking_conn = _FakeConn()
+    blocking_conn.cursor = lambda: BlockingCursor(blocking_conn)
+    worker = threading.Thread(
+        target=snapshot_store._ensure_schema,
+        args=(blocking_conn.cursor(), blocking_conn, "db-slow"),
+        daemon=True,
+    )
+    worker.start()
+    assert entered.wait(timeout=5)
+    try:
+        # 全局锁实现下这一步会被 db-slow 的 DDL 阻塞。
+        token = snapshot_store._ensure_schema(
+            ready_conn.cursor(), ready_conn, "db-ready"
+        )
+        assert token is snapshot_store._SCHEMA_READY_KEYS["db-ready"]
+    finally:
+        release.set()
+        worker.join(timeout=5)

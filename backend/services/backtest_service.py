@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 from dateutil.relativedelta import relativedelta
@@ -71,12 +71,15 @@ class Trade:
     buy_nav: float
     shares: float
     buy_fee: float
-    signal_date: pd.Timestamp | None = None  # 信号日（收盘后才确认触发）
     sell_date: pd.Timestamp | None = None
     sell_nav: float | None = None
     sell_fee: float | None = None
     holding_days: int | None = None
     return_pct: float | None = None
+    # signal_date 只能关键字传参且排在末尾：它曾插在 sell_date
+    # 之前，旧版五位置参数构造 Trade(buy, nav, shares, fee, sell)
+    # 会把 sell_date 静默赋给 signal_date、已卖出误判未平仓。
+    signal_date: pd.Timestamp | None = field(default=None, kw_only=True)  # 信号日
 
     def to_dict(self) -> dict:
         return {
@@ -112,7 +115,9 @@ def simulate_strategy(
     触发时当日申购截止已过，只能下一交易日按其净值成交（见模块
     docstring 的信号时序论证）。信号落在样本最后一日则无下一交易日
     可执行，不产生交易。卖出到期日预先已知，可在截止前下单按当日
-    净值成交。同一日先判定到期卖出、卖出后当日不再产生买入信号。
+    净值成交。到期卖出日收盘后可产生新的买入信号、次日成交：
+    禁止的是同日卖出又买入，次日成交机制本身已保证这一点，
+    卖出日禁止产生信号只会无谓推迟重新入场一天。
     评估段之前的数据只用于窗口预热。返回（逐日权益 Series，交易列表）；
     期末未卖出的仓位记为 open 交易，权益按最后净值盯市，不计赎回费。
     """
@@ -129,7 +134,6 @@ def simulate_strategy(
     for i in range(eval_start_idx, len(nav)):
         today = dates[i]
         price = float(values[i])
-        sold_today = False
         if open_trade is not None and sell_on_or_after is not None and today >= sell_on_or_after:
             holding_days = (today - open_trade.buy_date).days
             gross = shares * price
@@ -145,7 +149,6 @@ def simulate_strategy(
             open_trade = None
             sell_on_or_after = None
             shares = 0.0
-            sold_today = True
         if open_trade is None and pending_signal_date is not None:
             # 昨日收盘后确认的信号，今日按今日净值成交——无论今日
             # 是否仍满足阈值（下单时并不知道今日净值）。
@@ -158,7 +161,7 @@ def simulate_strategy(
             sell_on_or_after = today + hold
             cash = 0.0
             pending_signal_date = None
-        if open_trade is None and pending_signal_date is None and not sold_today:
+        if open_trade is None and pending_signal_date is None:
             window = values[max(0, i - LOOKBACK_DAYS + 1) : i + 1]
             peak = float(window.max()) if len(window) else 0.0
             if peak > 0 and price <= peak * (1.0 - threshold):

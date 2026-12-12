@@ -36,7 +36,14 @@ _CAPTURED_AT_DDL = (
 # 静默失败，直到进程重启。按库记账后，轮换到新连接串会重新确保；
 # 同一连接串背后的库被重建时，读写失败会把该库标记失效（见
 # load_all/save 的 except），下一次调用重新补列，自愈而非永久坏死。
-_SCHEMA_READY_KEYS: set[str] = set()
+# 就绪标记带版本令牌：失效时只许清除自己使用的那一版。旧实现
+# 是无版本 set，两个并发请求同因缺表失败时，先失败者清除标记、
+# 第三方重新确保成功，后失败者的延迟 discard 会把新标记也清
+# 掉，导致重复 DDL 抢表锁。
+_SCHEMA_READY_KEYS: dict[str, object] = {}
+# 按库分锁：一个库补列等表锁时，不阻塞其他已就绪库的读写。
+# 全局锁只保护两张映射表本身，临界区内不做任何 IO。
+_SCHEMA_LOCKS: dict[str, threading.Lock] = {}
 _SCHEMA_LOCK = threading.Lock()
 
 
@@ -44,19 +51,46 @@ def _database_key(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
-def _ensure_schema(cur, conn, database_key: str) -> None:
-    # ALTER 即使列已存在也要拿表锁，故每个库在进程内只确保一次；
-    # 但确保动作本身幂等（IF NOT EXISTS），标记失效后可安全重跑。
+def _schema_lock_for(database_key: str) -> threading.Lock:
     with _SCHEMA_LOCK:
-        if database_key in _SCHEMA_READY_KEYS:
-            return
+        return _SCHEMA_LOCKS.setdefault(database_key, threading.Lock())
+
+
+def _ensure_schema(cur, conn, database_key: str) -> object:
+    """确保该库 schema 就绪，返回本次使用的就绪版本令牌。
+
+    ALTER 即使列已存在也要拿表锁，故每个库在进程内只确保一次；
+    但确保动作本身幂等（IF NOT EXISTS），标记失效后可安全重跑。
+    调用方失败时把令牌交给 _invalidate_schema，只失效自己那版。
+    """
+    with _SCHEMA_LOCK:
+        token = _SCHEMA_READY_KEYS.get(database_key)
+    if token is not None:
+        return token
+    with _schema_lock_for(database_key):
+        with _SCHEMA_LOCK:
+            token = _SCHEMA_READY_KEYS.get(database_key)
+        if token is not None:
+            return token
         cur.execute(_TABLE_DDL)
         cur.execute(_CAPTURED_AT_DDL)
         # DDL 必须先提交再标记就绪：Postgres DDL 在事务内，旧实现
         # load_all 路径从不 commit、关连接即回滚建表/补列，却已把
         # 进程标志置 True，后续 save 跳过确保直接写不存在的表。
         conn.commit()
-        _SCHEMA_READY_KEYS.add(database_key)
+        token = object()
+        with _SCHEMA_LOCK:
+            _SCHEMA_READY_KEYS[database_key] = token
+        return token
+
+
+def _invalidate_schema(database_key: str | None, token: object | None) -> None:
+    """失效就绪标记，但只失效调用方使用的那一版（防延迟失败误清）。"""
+    if database_key is None or token is None:
+        return
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY_KEYS.get(database_key) is token:
+            del _SCHEMA_READY_KEYS[database_key]
 
 
 def _connect():
@@ -81,12 +115,13 @@ def load_all() -> dict[str, dict[str, Any]]:
     """
     conn = None
     database_key = None
+    schema_token = None
     try:
         conn, database_key = _connect()
         if conn is None:
             return {}
         with conn.cursor() as cur:
-            _ensure_schema(cur, conn, database_key)
+            schema_token = _ensure_schema(cur, conn, database_key)
             cur.execute(
                 "SELECT key, payload, updated_at, captured_at FROM fa_snapshots"
             )
@@ -103,8 +138,7 @@ def load_all() -> dict[str, dict[str, Any]]:
     except Exception as exc:
         # 失败可能是库已被轮换/重建（表或列消失）：失效该库的就绪
         # 标记，下一次调用重新建表补列，而不是永久静默失败。
-        if database_key is not None:
-            _SCHEMA_READY_KEYS.discard(database_key)
+        _invalidate_schema(database_key, schema_token)
         logger.warning("snapshot load_all failed: %s", exc)
         return {}
     finally:
@@ -131,6 +165,7 @@ def save(
     captured = captured_at or datetime.now(timezone.utc)
     conn = None
     database_key = None
+    schema_token = None
     try:
         conn, database_key = _connect()
         if conn is None:
@@ -138,7 +173,7 @@ def save(
         from psycopg.types.json import Jsonb
 
         with conn.cursor() as cur:
-            _ensure_schema(cur, conn, database_key)
+            schema_token = _ensure_schema(cur, conn, database_key)
             cur.execute(
                 # updated_at 保持"实际写入时刻"语义（now()），版本比较
                 # 只看 captured_at；严格 > 保证同版本不互覆。
@@ -155,8 +190,7 @@ def save(
             )
         conn.commit()
     except Exception as exc:
-        if database_key is not None:
-            _SCHEMA_READY_KEYS.discard(database_key)
+        _invalidate_schema(database_key, schema_token)
         logger.warning("snapshot save failed for %s: %s", key, exc)
     finally:
         if conn is not None:
