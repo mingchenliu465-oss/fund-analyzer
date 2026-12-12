@@ -1095,6 +1095,33 @@ export async function getComparison(
   );
 }
 
+// ── 数据源状态总览（GET /api/data-status）──
+// null 表示该信息未被登记/无法汇总，如实展示「未登记/未知」，不推算补齐。
+
+export interface DataStatusModule {
+  module: string;
+  label: string;
+  status: "available" | "stale" | "unavailable";
+  is_snapshot: boolean;
+  item_count: number | null;
+  last_success_at: string | null;
+  latest_observation_date: string | null;
+  cache_expires_at: string | null;
+  source: string | null;
+  note: string | null;
+}
+
+export interface DataStatusResult {
+  generated_at: string;
+  modules: DataStatusModule[];
+  snapshot_store: { configured: boolean; note: string };
+  definitions: string[];
+}
+
+export async function getDataStatus(): Promise<DataStatusResult> {
+  return fetchJson<DataStatusResult>("/api/data-status", undefined, DETAIL_TIMEOUT_MS);
+}
+
 // ── 真实持仓 API ──
 
 export async function getRealPortfolio(): Promise<RealPortfolioSummary> {

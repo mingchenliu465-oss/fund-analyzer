@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion } from "framer-motion";
-import { BarChart3, PieChart, FileText, Home, Scale, Menu, X, Sparkles, History } from "lucide-react";
+import { BarChart3, PieChart, FileText, Home, Scale, Menu, X, Sparkles, History, FlaskConical, DatabaseZap } from "lucide-react";
 import { useState } from "react";
 
 const SERIF = "'Noto Serif CJK SC', 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif";
@@ -15,6 +15,7 @@ const navGroups = [
       { href: "/", label: "首页", icon: Home },
       { href: "/fund", label: "基金分析", icon: BarChart3 },
       { href: "/compare", label: "基金对比", icon: Scale },
+      { href: "/workbench", label: "研究工作台", icon: FlaskConical },
       { href: "/history-frequency", label: "历史频率", icon: History },
     ],
   },
@@ -28,7 +29,10 @@ const navGroups = [
   },
   {
     title: "验证",
-    items: [{ href: "/backtest", label: "诚实回测", icon: History }],
+    items: [
+      { href: "/backtest", label: "诚实回测", icon: History },
+      { href: "/data-status", label: "数据状态", icon: DatabaseZap },
+    ],
   },
 ];
 
