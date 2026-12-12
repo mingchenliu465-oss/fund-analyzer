@@ -61,6 +61,7 @@ def _optional_nav(value: Any) -> float | None:
 _CACHE: dict[str, tuple[Any, float]] = {}
 _DEFAULT_TTL_SECONDS = 1800  # 30 分钟（基金净值数据日内不更新）
 _LIST_TTL_SECONDS = 3600  # 1 小时（基金列表与排行榜每天更新一次）
+_EMPTY_RESULT_TTL = 60  # 空结果短暂退避，避免反复请求慢源
 
 
 def _get_cache(key: str) -> Any | None:
@@ -186,9 +187,9 @@ def restore_persisted_snapshots() -> None:
 
 # ---------------------------------------------------------------------------
 # 基金列表落盘缓存：内存缓存之外的最后一层真实数据快照。
-# 拉取成功时落盘；拉取失败且内存无缓存时读回这份旧列表（列表项自带
-# nav_date/nav_status，旧数据的日期与新鲜度不会被篡改）。这与 rankings
-# 保留过期快照的模式一致：返回的是上次真实拉到的数据，不是编造数据。
+# 拉取成功时落盘，拉取失败且内存无缓存时读回这份旧列表。
+# 读写时原样保留 nav_date/nav_status，返回给调用方时按观测日重算新鲜度。
+# 与 rankings 保留过期快照的模式一致，始终保留真实观测值。
 # 文件在 backend/database/ 下，已被 .gitignore 覆盖，不进 git。
 # ---------------------------------------------------------------------------
 
@@ -417,6 +418,22 @@ def nav_data_status(observation: Any, today: "date | None" = None) -> str:
     return NAV_STATUS_STALE
 
 
+def _recompute_nav_status(items: list[FundSummary]) -> list[FundSummary]:
+    """按观测日重算新鲜度，保留原始缓存条目，状态未变时复用整个列表。"""
+    statuses: dict[str | None, str] = {}
+    result = items
+    for index, item in enumerate(items):
+        observed = item.nav_date
+        if observed not in statuses:
+            statuses[observed] = nav_data_status(observed)
+        status = statuses[observed]
+        if item.nav_status != status:
+            if result is items:
+                result = items.copy()
+            result[index] = item.model_copy(update={"nav_status": status})
+    return result
+
+
 def is_current_nav(observation: Any, today: "date | None" = None) -> bool:
     """该观测值能否当作"当前净值"使用。只有 fresh 才算。"""
     return nav_data_status(observation, today) == NAV_STATUS_FRESH
@@ -479,6 +496,11 @@ def _load_fund_list() -> list[FundSummary]:
     返回空列表：绝不返回硬编码的替代基金池（那会让用户看到
     真实代码 + 伪造净值的基金）。
     """
+    # 所有来源共用返回边界，重算在名录加载锁和抓取异常处理之外执行。
+    return _recompute_nav_status(_load_raw_fund_list())
+
+
+def _load_raw_fund_list() -> list[FundSummary]:
     cached = _get_cache("fund_list")
     if cached is not None:
         return cached
@@ -506,6 +528,8 @@ def _load_fund_list() -> list[FundSummary]:
                 _f_enrich = _ex.submit(_build_enrichment_lookup)
                 df = _f_list.result()
                 enrichment = _f_enrich.result()
+            if df.empty:
+                raise ValueError("fund_name_em returned an empty frame")
             # 名录在这里预取：`_is_etf_code()` 依赖它，若等到下面的逐行循环里
             # 首次调用，会在持 _FUND_LIST_LOCK 的情况下串行等一次网络。
             _etf_registry()
@@ -540,22 +564,22 @@ def _load_fund_list() -> list[FundSummary]:
                         heat=None,
                     )
                 )
+            if not funds:
+                raise ValueError("fund_name_em yielded no funds after parsing")
             _set_cache("fund_list", funds, _LIST_TTL_SECONDS)
-            if funds:
-                _write_fund_list_disk_cache(funds)
+            _write_fund_list_disk_cache(funds)
             enriched_count = sum(1 for f in funds if f.nav is not None and f.nav > 0)
             logger.info("Fund list loaded: %d total, %d enriched with real data", len(funds), enriched_count)
             return funds
         except Exception as exc:
             logger.warning("akshare fund_name_em failed: %s", exc)
-            # 源头失败且内存无缓存：回退到上次真实拉取成功后落盘的旧列表
-            # （日期/新鲜度字段原样保留，不冒充新数据）；没有落盘才返回空。
+            # 有真实快照时沿用落盘兜底 TTL，完全无数据时仅短暂退避。
             disk_funds = _read_fund_list_disk_cache()
-            if disk_funds:
-                _set_cache("fund_list", disk_funds, _DISK_CACHE_TTL_SECONDS)
-                return disk_funds
-            logger.warning("No fund list disk cache available; returning empty list")
-            return []
+            if not disk_funds:
+                logger.warning("No fund list disk cache available; returning empty list")
+            ttl = _DISK_CACHE_TTL_SECONDS if disk_funds else _EMPTY_RESULT_TTL
+            _set_cache("fund_list", disk_funds, ttl)
+            return disk_funds
 
 
 def _simplify_type(raw: str) -> str:
@@ -767,6 +791,12 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
     cache_key = f"nav:{code}"
     cached = _get_cache(cache_key)
     if cached is not None:
+        # 其他基金的抓取可能已经覆盖最近一次状态，命中缓存时同步恢复。
+        if cached.empty:
+            reason = cached.attrs.get("_nav_fetch_error")
+            _record_nav_fetch(code, "failed" if reason is not None else "empty", reason)
+        else:
+            _record_nav_fetch(code, "ok")
         return cached
 
     try:
@@ -819,12 +849,16 @@ def _fetch_nav_history(code: str) -> pd.DataFrame:
         df = df.sort_values("净值日期").reset_index(drop=True)
         df = df[_NAV_COLUMNS]
         _record_nav_fetch(code, "ok" if not df.empty else "empty")
-        _set_cache(cache_key, df, ttl=3600)  # 1 小时，净值日内不变
+        _set_cache(cache_key, df, ttl=_EMPTY_RESULT_TTL if df.empty else 3600)
         return df
     except Exception as exc:
         logger.warning("nav history fetch failed for %s: %s", code, exc)
-        _record_nav_fetch(code, "failed", f"{type(exc).__name__}: {exc}")
-        return pd.DataFrame(columns=_NAV_COLUMNS)
+        reason = f"{type(exc).__name__}: {exc}"
+        df = pd.DataFrame(columns=_NAV_COLUMNS)
+        df.attrs["_nav_fetch_error"] = reason
+        _record_nav_fetch(code, "failed", reason)
+        _set_cache(cache_key, df, ttl=_EMPTY_RESULT_TTL)
+        return df
 
 
 def total_return_series(df: pd.DataFrame) -> pd.Series:
@@ -1164,10 +1198,7 @@ def _metrics_from_nav(nav_df: pd.DataFrame, ftype: str) -> FundMetrics:
 # -----------------------------------------------------------------------------
 
 _HOLDINGS_CACHE_TTL = 86400  # 24 小时（季报数据不常变）
-# 抓取**失败**时只能短缓存：一次网络抖动若按 24 小时缓存空结果，会让这只基金的
-# 重仓/行业整整一天都是空的（而数据其实拿得到）。空结果本身也可能是合法稳态
-# （例如股票持仓为空的债基），所以只有异常路径用短 TTL。
-_HOLDINGS_FAILURE_TTL = 60  # 历史常量（失败路径已改为 last-good 兜底、不再写空缓存；保留供旧测试引用）
+_HOLDINGS_FAILURE_TTL = _EMPTY_RESULT_TTL  # 兼容旧测试，异常路径仍直接重试
 _HOLDINGS_AS_OF: dict[str, str | None] = {}
 _SECTORS_AS_OF: dict[str, str | None] = {}
 
@@ -1219,8 +1250,29 @@ def _latest_report_period(labels: "pd.Series", code: str, what: str) -> Any | No
     return latest
 
 
+def _backoff_empty_report(cache_key: str) -> list[Any] | None:
+    _set_cache(f"{cache_key}:empty_backoff", True, _EMPTY_RESULT_TTL)
+    return _get_last_good(cache_key) or None
+
+
+def _cache_nonempty_report(
+    cache_key: str, items: list[TopHolding] | list[Sector], as_of: str
+) -> None:
+    _set_last_good(cache_key, items)
+    _set_cache(cache_key, items, _HOLDINGS_CACHE_TTL)
+    _CACHE.pop(f"{cache_key}:empty_backoff", None)
+    # 快照同时保存报告期，重启恢复后仍能披露数据所属时点。
+    _persist_snapshot(
+        cache_key,
+        {
+            "items": [item.model_dump(mode="json", by_alias=True) for item in items],
+            "as_of": as_of,
+        },
+    )
+
+
 def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
-    """从 akshare 获取基金**最新报告期**的前十大持仓。失败时返回 None。
+    """获取基金最新报告期的前十大持仓，失败时回退上次成功快照或 None。
 
     上游 `fund_portfolio_hold_em(date="")` 会一次性返回最新年度内的**所有季度**，
     且行序不保证最新在前（实测 000001 的 frame 第一组是 "2026年1季度"，而
@@ -1229,27 +1281,29 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
     并把 as_of 也标成旧季度。
     """
     cache_key = f"holdings:{code}"
+    if _get_cache(f"{cache_key}:empty_backoff"):
+        return _get_last_good(cache_key) or None
     cached = _get_cache(cache_key)
-    if cached is not None:
-        return cached if cached else None  # 空列表也缓存
+    if cached:
+        return cached
 
     try:
         # 空日期让上游返回最新可用披露期；固定年份会把过期季报冒充当前持仓。
         df = _call_akshare(ak.fund_portfolio_hold_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
-        if df.empty or "季度" not in df.columns:
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+        if df.empty or not {"季度", "股票名称", "占净值比例"}.issubset(df.columns):
+            return _backoff_empty_report(cache_key)
 
         latest_quarter = _latest_report_period(df["季度"], code, "holdings")
         if latest_quarter is None:
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+            return _backoff_empty_report(cache_key)
 
-        _HOLDINGS_AS_OF[code] = str(latest_quarter)
         qtr_df = df[df["季度"] == latest_quarter].head(10)
 
         holdings: list[TopHolding] = []
         for _, row in qtr_df.iterrows():
+            name = str(row["股票名称"]).strip()
+            if pd.isna(row["股票名称"]) or not name or name == "nan":
+                continue
             raw_weight = _optional_float(row.get("占净值比例"))
             if raw_weight is None:
                 # 缺失的权重不能变成 0：0% 权重等于"没有这只持仓"，
@@ -1261,25 +1315,18 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
                 continue
             holdings.append(
                 TopHolding(
-                    name=str(row.get("股票名称", "")).strip(),
+                    name=name,
                     code=str(row.get("股票代码", "")).strip() if pd.notna(row.get("股票代码")) else None,
                     weight=raw_weight,
                     change_pct=None,  # 季报不含当日涨跌
                 )
             )
-        _set_cache(cache_key, holdings, _HOLDINGS_CACHE_TTL)
-        if holdings:
-            _set_last_good(cache_key, holdings)
-            # 信封带报告期：只存列表会在重启恢复后丢掉 as_of，
-            # 页面只能显示无日期的旧持仓（2026-12-11 审计）。
-            _persist_snapshot(
-                cache_key,
-                {
-                    "items": [h.model_dump(mode="json", by_alias=True) for h in holdings],
-                    "as_of": str(latest_quarter),
-                },
-            )
-        return holdings if holdings else None
+        if not holdings:
+            return _backoff_empty_report(cache_key)
+        as_of = str(latest_quarter)
+        _HOLDINGS_AS_OF[code] = as_of
+        _cache_nonempty_report(cache_key, holdings, as_of)
+        return holdings
     except Exception as exc:
         logger.warning("Real holdings fetch failed for %s: %s", code, exc)
         # 失败不再缓存空结果：有上次成功快照就先顶着（哪怕已过期），
@@ -1289,7 +1336,7 @@ def _fetch_real_holdings(code: str) -> list[TopHolding] | None:
 
 
 def _fetch_real_sectors(code: str) -> list[Sector] | None:
-    """从 akshare 获取基金**最新报告期**的行业配置。失败时返回 None。
+    """获取基金最新报告期的行业配置，失败时回退上次成功快照或 None。
 
     上游 `fund_portfolio_industry_allocation_em(date="")` 同时返回多个报告期
     （实测 000001 返回 2026-06-30 与 2026-03-31 两期）。原实现遍历所有行并按
@@ -1300,15 +1347,16 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
     不归一化。合计不足 100% 是真实的（未披露部分），必须如实呈现。
     """
     cache_key = f"sectors:{code}"
+    if _get_cache(f"{cache_key}:empty_backoff"):
+        return _get_last_good(cache_key) or None
     cached = _get_cache(cache_key)
-    if cached is not None:
-        return cached if cached else None
+    if cached:
+        return cached
 
     try:
         df = _call_akshare(ak.fund_portfolio_industry_allocation_em, symbol=code, date="", timeout=_PORTFOLIO_TIMEOUT)
         if df.empty:
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+            return _backoff_empty_report(cache_key)
 
         # 列名检测：akshare 返回 序号/行业类别/占净值比例/市值/截止时间
         name_col = None
@@ -1325,22 +1373,18 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
 
         if name_col is None or weight_col is None:
             logger.warning("Sector columns not found for %s, available: %s", code, list(df.columns))
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+            return _backoff_empty_report(cache_key)
 
         as_of_col = next((c for c in ("截止时间", "季度", "报告期", "截止日期") if c in df.columns), None)
         if as_of_col is None:
             # 没有报告期就无法证明这些权重属于同一时点，不能拼成一张配置图。
             logger.warning("Sectors %s: no report-period column, available: %s", code, list(df.columns))
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+            return _backoff_empty_report(cache_key)
 
         latest_period = _latest_report_period(df[as_of_col], code, "sectors")
         if latest_period is None:
-            _set_cache(cache_key, [], _HOLDINGS_CACHE_TTL)
-            return None
+            return _backoff_empty_report(cache_key)
 
-        _SECTORS_AS_OF[code] = str(latest_period)
         period_df = df[df[as_of_col] == latest_period]
 
         colors = ["#171717", "#0071e3", "#6e6e73", "#00a550", "#ff9500",
@@ -1349,7 +1393,7 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
         rows: list[tuple[str, float]] = []
         for _, row in period_df.iterrows():
             name = str(row[name_col]).strip()
-            if not name or name == "nan":
+            if pd.isna(row[name_col]) or not name or name == "nan":
                 continue
             weight = _optional_float(row[weight_col])
             if weight is None:
@@ -1381,17 +1425,12 @@ def _fetch_real_sectors(code: str) -> list[Sector] | None:
             Sector(name=name, weight=round(weight, 2), color=colors[i % len(colors)])
             for i, (name, weight) in enumerate(deduped[:10])
         ]
-        _set_cache(cache_key, sectors, _HOLDINGS_CACHE_TTL)
-        if sectors:
-            _set_last_good(cache_key, sectors)
-            _persist_snapshot(
-                cache_key,
-                {
-                    "items": [x.model_dump(mode="json", by_alias=True) for x in sectors],
-                    "as_of": str(latest_period),
-                },
-            )
-        return sectors if sectors else None
+        if not sectors:
+            return _backoff_empty_report(cache_key)
+        as_of = str(latest_period)
+        _SECTORS_AS_OF[code] = as_of
+        _cache_nonempty_report(cache_key, sectors, as_of)
+        return sectors
     except Exception as exc:
         logger.warning("Real sectors fetch failed for %s: %s", code, exc)
         # 同持仓：失败不缓存空结果，优先返回上次成功快照。
@@ -1457,7 +1496,7 @@ def rankings(limit: int = 10) -> list[FundSummary]:
                     raise
             else:
                 _RANKINGS_LOCK.release()
-    return snapshot[:limit]
+    return _recompute_nav_status(snapshot[:limit])
 
 
 def _refresh_rankings() -> None:
