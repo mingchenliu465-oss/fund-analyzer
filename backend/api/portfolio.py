@@ -62,7 +62,10 @@ def auto_drip(data: DripCreate):
 
 @router.put("/holdings/{holding_id}", response_model=HoldingItem)
 def update_holding(holding_id: int, data: HoldingCreate):
-    h = portfolio_service.update_holding(holding_id, data)
+    try:
+        h = portfolio_service.update_holding(holding_id, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not h:
         raise HTTPException(status_code=404, detail="Holding not found")
     return h

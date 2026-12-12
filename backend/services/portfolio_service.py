@@ -369,6 +369,8 @@ def add_holding(data: HoldingCreate) -> HoldingItem:
 
 def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
     with closing(get_connection()) as conn, conn:
+        # 在读取份额和买入日期前取得写锁，避免并发修改导致卖出留痕失真。
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             "SELECT * FROM holdings WHERE id = ?", [holding_id]
         ).fetchone()
@@ -376,6 +378,14 @@ def mark_sold(holding_id: int, data: SellRequest) -> HoldingItem | None:
             return None
         if existing["is_sold"]:
             raise ValueError("Holding already sold")
+
+        sell_date = date.fromisoformat(data.sell_date)
+        try:
+            buy_date = date.fromisoformat(existing["buy_date"])
+        except (TypeError, ValueError):
+            buy_date = None  # 历史买入日期异常时仍允许卖出。
+        if buy_date is not None and sell_date < buy_date:
+            raise ValueError("卖出日期不能早于买入日期")
 
         auto_amount = _calc_auto_sell_amount(float(existing["shares"]), data.sell_nav)
         sell_amount = (
@@ -409,20 +419,58 @@ def delete_holding(holding_id: int) -> bool:
 
 
 def update_holding(holding_id: int, data: HoldingCreate) -> HoldingItem | None:
-    fund_name = _resolve_fund_name(data.fund_code, data.fund_name)
-    conn = get_connection()
-    conn.execute(
-        """UPDATE holdings SET fund_code=?, fund_name=?, fund_type=?, buy_date=?,
-           buy_amount=?, buy_nav=?, shares=?, fee=?, notes=?
-           WHERE id=?""",
-        [data.fund_code, fund_name, data.fund_type, data.buy_date,
-         data.buy_amount, data.buy_nav, data.shares, data.fee, data.notes, holding_id],
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM holdings WHERE id = ?", [holding_id]).fetchone()
-    conn.close()
-    if not row:
-        return None
+    with closing(get_connection()) as conn, conn:
+        def read_holding():
+            return conn.execute(
+                "SELECT * FROM holdings WHERE id = ?", [holding_id]
+            ).fetchone()
+
+        existing = read_holding()
+        if existing is None:
+            return None
+
+        fund_name = None
+        if not existing["is_sold"]:
+            fund_name = _resolve_fund_name(data.fund_code, data.fund_name)
+            updated = conn.execute(
+                """UPDATE holdings SET fund_code=?, fund_name=?, fund_type=?, buy_date=?,
+                   buy_amount=?, buy_nav=?, shares=?, fee=?, notes=?
+                   WHERE id=? AND COALESCE(is_sold, 0) = 0""",
+                [data.fund_code, fund_name, data.fund_type, data.buy_date,
+                 data.buy_amount, data.buy_nav, data.shares, data.fee, data.notes, holding_id],
+            ).rowcount
+            if updated == 0:
+                # 名称解析期间可能已被删除或卖出。
+                existing = read_holding()
+                if existing is None:
+                    return None
+
+        if existing["is_sold"]:
+            if (
+                data.fund_code.strip() != (existing["fund_code"] or "").strip()
+                or data.buy_date.strip() != (existing["buy_date"] or "").strip()
+                or any(
+                    not math.isclose(
+                        getattr(data, field),
+                        existing[field] if existing[field] is not None else 0,
+                        rel_tol=1e-9, abs_tol=1e-9,
+                    )
+                    for field in ("buy_amount", "buy_nav", "shares", "fee")
+                )
+            ):
+                raise ValueError(
+                    "已卖出持仓不可修改交易关键字段，如需更正请删除重建或走更正流程"
+                )
+            if fund_name is None:
+                fund_name = _resolve_fund_name(data.fund_code, data.fund_name)
+            conn.execute(
+                "UPDATE holdings SET fund_name=?, fund_type=?, notes=? WHERE id=?",
+                [fund_name, data.fund_type, data.notes, holding_id],
+            )
+
+        row = read_holding()
+        if row is None:
+            return None
     _record_snapshot_after_write()
     return _holding_no_nav(_row_to_dict(row))
 
