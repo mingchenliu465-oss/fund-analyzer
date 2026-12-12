@@ -344,3 +344,43 @@ def test_fresh_cache_hit_does_not_renew_ttl():
         nav, _ = service._get_holding_nav("000001")
     assert nav == 1.5
     set_cache.assert_not_called()
+
+
+def test_ranking_detail_sold_exactly_at_boundary_is_excluded():
+    """榜单口径：卖出恰在净值日前 15 天（boundary）时，真实区间
+    prev>=boundary，该卖出必在区间开始之前，不得计已实现贡献。"""
+    from models.fund import FundSummary
+
+    boundary = TODAY - timedelta(days=15)
+    lots = [
+        lot(),
+        lot(is_sold=True, sell_date=boundary.isoformat(), sell_amount=200.0),
+    ]
+    summary = FundSummary(
+        code="000001", name="x", company="c", type="股票型", nav=1.1,
+        nav_date=TODAY.isoformat(), nav_status="fresh", change_pct=10.0,
+        risk_level=None, size="-",
+    )
+    with patch.object(service, "list_holdings", return_value=lots), \
+         patch.object(service.fund_service, "_load_fund_list", return_value=[summary]), \
+         patch.object(service.fund_service, "is_current_nav", return_value=True), \
+         patch.object(service.fund_service, "_is_etf_code", return_value=False):
+        result = service.attribution()
+    assert result["today_return"] == pytest.approx(10)  # 只有在持批次 100×10%
+    assert result["summary"]["excluded_count"] == 1
+
+
+def test_official_growth_magnitude_mismatch_falls_back_to_computed():
+    """日增长率方向对但量级与累计净值增量差 10 倍（脏数据）时，
+    不得用它放大贡献；退回累计增量口径。"""
+    frame = pd.DataFrame({
+        "净值日期": [PREV.isoformat(), TODAY.isoformat()],
+        "单位净值": [1.0, 1.01],
+        "累计净值": [2.0, 2.01],
+        "日增长率": [0.0, 10.0],  # 真实涨幅 1%
+    })
+    with patch.object(service.fund_service, "_fetch_nav_history", return_value=frame), \
+         patch.object(service.fund_service, "is_current_nav", return_value=True), \
+         patch.object(service.fund_service, "_is_etf_code", return_value=False):
+        detail = service._nav_change_detail("000001")
+    assert detail["change_pct"] == pytest.approx(1.0)

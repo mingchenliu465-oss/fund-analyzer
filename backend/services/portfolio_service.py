@@ -869,12 +869,21 @@ def _nav_change_detail_impl(code: str) -> tuple[dict[str, Any] | None, str]:
         # 会把贡献金额压到无法与市值变化对账。ETF 累计净值经份额折算
         # 调整、尺度与单位净值脱钩，只能用累计比值。官方日增长率可用
         # 且与累计增量方向一致时优先用它。
-        if growth is not None and growth != 0 and (cum_nav - prev_cum_nav) * growth > 0:
+        computed_pct = (
+            (cum_nav / prev_cum_nav - 1) * 100
+            if is_etf
+            else (cum_nav - prev_cum_nav) / prev_unit_nav * 100
+        )
+        # 官方日增长率优先，但须与累计净值增量推出的涨幅大体一致
+        # （容差覆盖净值 4 位小数与增长率 2 位小数的舍入）：方向对、
+        # 量级错的脏增长率不得直接放大贡献金额。ETF 身份未知时无
+        # 可靠推算口径，增长率可用则用它，不用加法口径硬算。
+        if growth is not None and growth != 0 and (cum_nav - prev_cum_nav) * growth > 0 and (
+            is_etf is None or abs(growth - computed_pct) <= 0.1
+        ):
             change_pct = growth
-        elif is_etf:
-            change_pct = (cum_nav / prev_cum_nav - 1) * 100
         else:
-            change_pct = (cum_nav - prev_cum_nav) / prev_unit_nav * 100
+            change_pct = computed_pct
         return {
             "unit_nav": unit_nav,
             "prev_unit_nav": prev_unit_nav,
@@ -1132,9 +1141,12 @@ def attribution() -> dict:
             "prev_unit_nav": nav / (1 + change_pct / 100),
             "change_pct": change_pct,
             "nav_date": info["nav_date"],
-            # 内部界定用：歧义判定已保证所有批次在该界之前买入/卖出；
-            # 对外 prev_nav_date 仍为 None，不冒充真实观测日。
-            "prev_nav_date": boundary - timedelta(days=1),
+            # 内部界定用：真实 prev 在 [boundary, nav_date) 内，取
+            # boundary 为下界——买入/卖出恰在 boundary 时都落在真实
+            # 区间开始之前（sell<=prev 排除、buy<=prev 非区间内买入），
+            # 与歧义判定一致；取 boundary-1 会把 boundary 当日卖出
+            # 误计为区间内已实现贡献。对外 prev_nav_date 仍为 None。
+            "prev_nav_date": boundary,
             "series": [],
             "is_etf": fund_service._is_etf_code(code),
         }
