@@ -24,6 +24,10 @@ class InsightContribution(BaseModel):
     contribution: float = 0.0
     contribution_rate: float = 0.0
     nav_stale: bool = False
+    nav_date: str | None = None
+    prev_nav_date: str | None = None
+    nav_source: str | None = None
+    not_yet_valued_count: int = 0
 
 
 class ReturnExplanation(BaseModel):
@@ -57,6 +61,23 @@ class OverlapPair(BaseModel):
     data_as_of: str | None = None
 
 
+class OverlapSkippedPair(BaseModel):
+    fund_a: str
+    fund_b: str
+    reason: str  # holdings_unavailable / missing_period / period_mismatch
+
+
+class OverlapCoverage(BaseModel):
+    """底层重叠比较的覆盖范围：部分覆盖必须可见，不得冒充完整。"""
+    total_codes: int = 0
+    considered_codes: list[str] = Field(default_factory=list)
+    truncated_codes: list[str] = Field(default_factory=list)
+    unavailable_codes: list[str] = Field(default_factory=list)
+    compared_pair_count: int = 0
+    significant_pair_count: int = 0
+    skipped_pairs: list[OverlapSkippedPair] = Field(default_factory=list)
+
+
 class RiskInsight(BaseModel):
     allocation: list[AllocationItem] = Field(default_factory=list)
     max_holding: MaxHolding = Field(default_factory=MaxHolding)
@@ -65,6 +86,7 @@ class RiskInsight(BaseModel):
     concentration_level: str = "暂无"
     overlap_status: str = "unavailable"
     overlap_pairs: list[OverlapPair] = Field(default_factory=list)
+    overlap_coverage: OverlapCoverage = Field(default_factory=OverlapCoverage)
     notes: list[str] = Field(default_factory=list)
 
 

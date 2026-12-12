@@ -176,40 +176,58 @@ def _usable_current_nav(nav: float | None, nav_date: str | None) -> bool:
 def _get_holding_nav(code: str) -> tuple[float, str | None] | None:
     """获取单只持仓基金的净值及其观测日；拿不到返回 None。
 
-    查找顺序：
-    1. 持仓净值缓存（含 nav / nav_date / updated_at）
-    2. 基金列表缓存 nav_map（排行榜，热门基金）
-    3. 用 fund_service.get_by_code() 单只接口补齐（非热门基金），并写缓存
+    候选顺序：持仓净值缓存 → 基金列表（榜单）→ 单只接口。**过期候选不能
+    截断查找**：缓存/榜单里的净值若已过期（交易日历判定非 fresh），必须
+    继续查单只接口，单只接口可能已有更新的净值；只有单只接口也拿不到
+    更新值时才返回过期候选（供调用方披露最后观测日，并由
+    _getportfolio_nav_fallback 拒绝把它当当前净值）。同理，过期榜单值
+    不得写入缓存覆盖可能更新的缓存值。
 
     返回的净值与观测日**只来自数据源**：绝不用买入净值、上次已知值、0 或
-    固定值兜底。新鲜度不在本函数判定，由调用方用交易日历判断。
+    固定值兜底。
     """
+    # (nav, nav_date, 来源)；缓存命中不得重新写缓存续期，否则频繁访问会
+    # 让一份 T-1 净值无限存活、挡住更新净值。
+    candidates: list[tuple[float, str | None, str]] = []
     cached = fund_service._get_cache(f"holding_nav:{code}")
     if cached is not None and cached.get("nav", 0) > 0:
-        return cached["nav"], cached.get("nav_date")
+        candidates.append((cached["nav"], cached.get("nav_date"), "cache"))
 
-    # 从列表缓存取
     try:
         funds = fund_service._load_fund_list()
         summary = next((f for f in funds if f.code == code), None)
         if summary is not None and summary.nav is not None and summary.nav > 0:
-            _set_holding_nav_cache(code, summary.nav, summary.nav_date)
-            return summary.nav, summary.nav_date
+            candidates.append((summary.nav, summary.nav_date, "ranking"))
     except Exception as exc:
         logger.warning("nav lookup from list failed for %s: %s", code, exc)
 
-    # 非热门基金：用单只接口补齐。
-    # 只把网络调用放进 try：属性访问放在外面，避免契约缺失被 except 静默吞掉。
+    for nav, nav_date, source in candidates:
+        if fund_service.is_current_nav(nav_date):
+            if source != "cache":
+                _set_holding_nav_cache(code, nav, nav_date)
+            return nav, nav_date
+
+    # 候选全部过期或缺失：查单只接口，它可能已有更新净值。
     try:
         detail = fund_service.get_by_code(code)
     except Exception as exc:
         logger.warning("get_by_code nav failed for %s: %s", code, exc)
-        return None
+        detail = None
 
-    if detail.nav is not None and detail.nav > 0:
-        _set_holding_nav_cache(code, detail.nav, detail.nav_date)
-        return detail.nav, detail.nav_date
-    return None
+    if detail is not None and detail.nav is not None and detail.nav > 0:
+        candidates.append((detail.nav, detail.nav_date, "detail"))
+        if fund_service.is_current_nav(detail.nav_date):
+            _set_holding_nav_cache(code, detail.nav, detail.nav_date)
+            return detail.nav, detail.nav_date
+
+    if not candidates:
+        return None
+    # 无 fresh 值：返回观测日最新的一份过期候选（仅供披露最后观测日）。
+    def _obs(candidate: tuple[float, str | None, str]) -> date:
+        return fund_service._to_date(candidate[1]) or date.min
+
+    best = max(candidates, key=_obs)
+    return best[0], best[1]
 
 
 def _getportfolio_nav_fallback(code: str) -> tuple[float | None, str | None, bool]:
@@ -234,6 +252,46 @@ def _getportfolio_nav_fallback(code: str) -> tuple[float | None, str | None, boo
     return nav, nav_date, False
 
 
+def _valuation_fields(row: dict, current_nav: float | None) -> dict[str, Any]:
+    """持仓估值字段，严格区分浮动与已实现口径。
+
+    已卖记录不再持有份额：current_nav/current_value/profit 一律为 None，
+    不得用原份额乘当前净值展示随市场变化的「市值/浮盈」；已实现收益
+    单独以 realized_profit = 卖出金额 − 成本（含买入费用）展示，
+    卖出金额缺失时为 None，不推算。
+    """
+    shares = float(row["shares"])
+    cost = float(row["buy_amount"]) + float(row.get("fee", 0))
+    if row.get("is_sold"):
+        sell_amount = row.get("sell_amount")
+        realized = (
+            round(float(sell_amount) - cost, 2) if sell_amount is not None else None
+        )
+        return {
+            "current_nav": None,
+            "current_value": None,
+            "cost": cost,
+            "profit": None,
+            "profit_pct": None,
+            "realized_profit": realized,
+            "realized_profit_pct": (
+                round(realized / cost * 100, 2)
+                if realized is not None and cost > 0 else None
+            ),
+        }
+    current_value = round(shares * current_nav, 2) if current_nav else None
+    profit = round(current_value - cost, 2) if current_value is not None else None
+    return {
+        "current_nav": current_nav,
+        "current_value": current_value,
+        "cost": cost,
+        "profit": profit,
+        "profit_pct": round(profit / cost * 100, 2) if profit is not None and cost > 0 else None,
+        "realized_profit": None,
+        "realized_profit_pct": None,
+    }
+
+
 def _enrich_holding_from_map(row: dict, nav_map: dict[str, float]) -> HoldingItem:
     """使用预构建的 NAV 映射表构造 HoldingItem（无 akshare 调用）。
 
@@ -248,11 +306,6 @@ def _enrich_holding_from_map(row: dict, nav_map: dict[str, float]) -> HoldingIte
 
     shares = float(row["shares"])
     buy_amount = float(row["buy_amount"])
-    cost = buy_amount + float(row.get("fee", 0))
-
-    current_value = round(shares * current_nav, 2) if current_nav else None
-    profit = round(current_value - cost, 2) if current_value is not None else None
-    profit_pct = round(profit / cost * 100, 2) if profit is not None and cost > 0 else None
 
     return HoldingItem(
         id=row["id"],
@@ -266,11 +319,7 @@ def _enrich_holding_from_map(row: dict, nav_map: dict[str, float]) -> HoldingIte
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
         **_sell_fields(row),
-        current_nav=current_nav,
-        current_value=current_value,
-        cost=cost,
-        profit=profit,
-        profit_pct=profit_pct,
+        **_valuation_fields(row, current_nav),
     )
 
 
@@ -283,7 +332,6 @@ def _holding_no_nav(row: dict) -> HoldingItem:
     """
     shares = float(row["shares"])
     buy_amount = float(row["buy_amount"])
-    cost = buy_amount + float(row.get("fee", 0))
 
     return HoldingItem(
         id=row["id"],
@@ -297,11 +345,7 @@ def _holding_no_nav(row: dict) -> HoldingItem:
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
         **_sell_fields(row),
-        current_nav=None,
-        current_value=None,
-        cost=cost,
-        profit=None,
-        profit_pct=None,
+        **_valuation_fields(row, None),
     )
 
 
@@ -323,11 +367,15 @@ def _enrich_holding(row: dict) -> HoldingItem:
     code = row["fund_code"]
     current_nav = None
     nav_date: str | None = None
-    try:
-        detail = fund_service.get_by_code(code)
-    except Exception as exc:
-        logger.warning("get_by_code failed for %s: %s", code, exc)
+    if row.get("is_sold"):
+        # 已卖记录不做当前估值，也不必为它查净值。
         detail = None
+    else:
+        try:
+            detail = fund_service.get_by_code(code)
+        except Exception as exc:
+            logger.warning("get_by_code failed for %s: %s", code, exc)
+            detail = None
 
     if detail is not None:
         nav_date = detail.nav_date
@@ -336,11 +384,6 @@ def _enrich_holding(row: dict) -> HoldingItem:
 
     shares = float(row["shares"])
     buy_amount = float(row["buy_amount"])
-    cost = buy_amount + float(row.get("fee", 0))
-
-    current_value = round(shares * current_nav, 2) if current_nav else None
-    profit = round(current_value - cost, 2) if current_value is not None else None
-    profit_pct = round(profit / cost * 100, 2) if profit is not None and cost > 0 else None
 
     return HoldingItem(
         id=row["id"],
@@ -354,12 +397,8 @@ def _enrich_holding(row: dict) -> HoldingItem:
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
         **_sell_fields(row),
-        current_nav=current_nav,
-        current_value=current_value,
-        cost=cost,
-        profit=profit,
-        profit_pct=profit_pct,
-        nav_stale=current_nav is None,
+        **_valuation_fields(row, current_nav),
+        nav_stale=current_nav is None and not row.get("is_sold"),
         nav_date=nav_date,
     )
 
@@ -529,6 +568,9 @@ def list_holdings(include_sold: bool = False) -> list[HoldingItem]:
     result: list[HoldingItem] = []
     for r in dict_rows:
         code = r["fund_code"]
+        if r.get("is_sold"):
+            result.append(_enrich_holding_from_map_r(r, code, None, False, None))
+            continue
         entry = nav_map.get(code)
         if (
             entry is not None
@@ -558,11 +600,6 @@ def _enrich_holding_from_map_r(
     """基于单个持仓代码与净值构造 HoldingItem（供 list_holdings 使用）。"""
     shares = float(row["shares"])
     buy_amount = float(row["buy_amount"])
-    cost = buy_amount + float(row.get("fee", 0))
-
-    current_value = round(shares * current_nav, 2) if current_nav else None
-    profit = round(current_value - cost, 2) if current_value is not None else None
-    profit_pct = round(profit / cost * 100, 2) if profit is not None and cost > 0 else None
 
     return HoldingItem(
         id=row["id"],
@@ -576,12 +613,8 @@ def _enrich_holding_from_map_r(
         fee=float(row.get("fee", 0)),
         notes=row.get("notes", ""),
         **_sell_fields(row),
-        current_nav=current_nav,
-        current_value=current_value,
-        cost=cost,
-        profit=profit,
-        profit_pct=profit_pct,
-        nav_stale=stale,
+        **_valuation_fields(row, current_nav),
+        nav_stale=stale and not row.get("is_sold"),
         nav_date=nav_date,
     )
 
@@ -740,73 +773,286 @@ def portfolio_history(period: str = "1M") -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 收益归因（今日收益来自哪里）
+# 收益归因（区间收益来自哪里）
 # ---------------------------------------------------------------------------
 
+# 净值区间最大自然日跨度：超过视为停牌/数据断档后恢复，涨跌不是「今日收益」。
+_MAX_NAV_INTERVAL_DAYS = 15
+# 已卖批次纳入归因候选的回望窗口（须覆盖净值区间 + T-1 滞后）。
+_SOLD_LOT_LOOKBACK_DAYS = 45
+
+
+def _nav_change_detail_ex(code: str) -> tuple[dict[str, Any] | None, str]:
+    """_nav_change_detail + 不可用原因：missing（取不到）/ stale / gap。
+
+    榜单兜底只允许 missing：已确认最新观测过期或区间断档时，再用榜单
+    涨幅会绕过断档保护、把跨期涨跌冒充今日收益。
+    """
+    detail, reason = _nav_change_detail_impl(code)
+    return detail, reason
+
+
+def _nav_change_detail(code: str) -> dict[str, Any] | None:
+    return _nav_change_detail_impl(code)[0]
+
+
+def _nav_change_detail_impl(code: str) -> tuple[dict[str, Any] | None, str]:
+    """最近两次净值观测的完整口径，拿不到/不可用返回 None。
+
+    返回 dict：unit_nav / prev_unit_nav（**单位净值**，唯一可乘份额估值
+    的口径）、change_pct（**累计净值**比值的总回报涨幅%，除息日不把分红
+    记成亏损）、nav_date / prev_nav_date（真实观测日，界定归因区间）、
+    series（近 30 条 (date, 单位净值, 累计净值)，供区间内买卖批次定位
+    买入/卖出日的累计净值）。
+
+    累计净值水平绝不乘份额：它含历史分红累积，尺度不等于可赎回单位净值。
+    新鲜度闸门：最新观测非 fresh、或与上一观测间隔超过
+    _MAX_NAV_INTERVAL_DAYS（停牌恢复的跨期涨跌）时返回 None。
+    """
+    try:
+        df = fund_service._fetch_nav_history(code)
+        if df is None or df.empty or len(df) < 2:
+            return None, "missing"
+        basis = fund_service.total_return_series(df)
+        rows: list[tuple[date, float, float, float | None]] = []
+        for (_, row), cum in zip(df.iterrows(), basis):
+            obs = fund_service._to_date(row.get("净值日期"))
+            try:
+                unit = float(row.get("单位净值"))
+                cum_value = float(cum)
+            except (TypeError, ValueError):
+                continue
+            if obs is None or not (
+                math.isfinite(unit) and unit > 0
+                and math.isfinite(cum_value) and cum_value > 0
+            ):
+                continue
+            try:
+                growth = float(row.get("日增长率"))
+                if not math.isfinite(growth):
+                    growth = None
+            except (TypeError, ValueError):
+                growth = None
+            rows.append((obs, unit, cum_value, growth))
+        if len(rows) < 2:
+            return None, "missing"
+        rows.sort(key=lambda item: item[0])
+        # 同日重复观测保留最后一条。
+        deduped: list[tuple[date, float, float, float | None]] = []
+        for item in rows:
+            if deduped and deduped[-1][0] == item[0]:
+                deduped[-1] = item
+            else:
+                deduped.append(item)
+        if len(deduped) < 2:
+            return None, "missing"
+        nav_date, unit_nav, cum_nav, growth = deduped[-1]
+        prev_date, prev_unit_nav, prev_cum_nav, _ = deduped[-2]
+        if prev_date >= nav_date:
+            return None, "missing"
+        if not fund_service.is_current_nav(nav_date):
+            logger.warning(
+                "nav change %s: last observation %s is not current; refusing to "
+                "report it as today's move", code, nav_date,
+            )
+            return None, "stale"
+        if (nav_date - prev_date).days > _MAX_NAV_INTERVAL_DAYS:
+            logger.warning(
+                "nav change %s: interval %s..%s spans %d days; not a daily move",
+                code, prev_date, nav_date, (nav_date - prev_date).days,
+            )
+            return None, "gap"
+        is_etf = fund_service._is_etf_code(code)
+        # 涨幅口径（实测 2026-12-11）：场外基金累计净值是加法口径
+        # （单位净值+累计分红），真实日收益 = 累计净值增量/上一单位净值，
+        # 与官方日增长率一致（161725：-0.0065/0.635=-1.02%）；累计比值
+        # 会把贡献金额压到无法与市值变化对账。ETF 累计净值经份额折算
+        # 调整、尺度与单位净值脱钩，只能用累计比值。官方日增长率可用
+        # 且与累计增量方向一致时优先用它。
+        if growth is not None and growth != 0 and (cum_nav - prev_cum_nav) * growth > 0:
+            change_pct = growth
+        elif is_etf:
+            change_pct = (cum_nav / prev_cum_nav - 1) * 100
+        else:
+            change_pct = (cum_nav - prev_cum_nav) / prev_unit_nav * 100
+        return {
+            "unit_nav": unit_nav,
+            "prev_unit_nav": prev_unit_nav,
+            "change_pct": change_pct,
+            "nav_date": nav_date,
+            "prev_nav_date": prev_date,
+            "series": [(d, u, c) for d, u, c, _g in deduped[-30:]],
+            "is_etf": is_etf,
+        }, "ok"
+    except Exception:
+        return None, "missing"
+
+
 def _etf_nav_change(code: str) -> tuple[float, float, float]:
-    """获取场内 ETF 的最近两条**基金净值**，返回 (今日净值, 昨日净值, 涨跌幅%)。
+    """场内 ETF 最近两条**基金净值** (今日单位净值, 上一单位净值, 累计净值涨幅%)。
 
-    必须用净值而不是二级市场收盘价：ETF 会相对净值折溢价（510300 实测
-    市价 4.5820 vs 单位净值 4.5793），拿市场价当净值会让"今日收益"里混进
-    折溢价变动，而那不是基金表现。
-
-    净值路径与场外基金完全一致，因此直接复用 `_open_fund_nav_change`。
+    必须用净值而不是二级市场收盘价：ETF 会相对净值折溢价，拿市场价当
+    净值会让「今日收益」混进折溢价变动。净值路径与场外基金一致。
+    不可用返回 (0.0, 0.0, 0.0)。
     """
     return _open_fund_nav_change(code)
 
 
 def _open_fund_nav_change(code: str) -> tuple[float, float, float]:
-    """获取场外基金的最近两条净值，返回 (今日净值, 昨日净值, 涨跌幅%)。
+    """最近两条净值 (今日单位净值, 上一单位净值, 累计净值涨幅%)。
 
-    用于收益归因的兜底：当某只持仓场外基金不在缓存基金列表里（或其榜单
-    涨跌幅缺失/为 0）时，直接从该基金的历史净值序列取最近两条计算真实
-    涨跌幅，避免"今日收益"被错误地显示为 +¥0 / 0%。
-
-    涨跌幅基于 **累计净值**：除息日单位净值下跌是分红到账，不是亏损，
-    用单位净值会把分红记成当日浮亏。
-
-    **新鲜度闸门**：序列最后一条只是"最近一次观测值"。对已退市/长期停牌的
-    基金，它可能是几年前的数据 —— 此时返回 (0.0, 0.0, 0.0)（调用方会据此
-    判定行情不可用并跳过），绝不把一条 2020 年的涨跌幅当成"今日收益"。
+    单位净值供乘份额估值；涨幅走累计净值（除息日单位净值下跌是分红
+    到账，不是亏损）。不可用返回 (0.0, 0.0, 0.0)，绝不把过期观测的
+    涨跌当成今日收益。
     """
-    try:
-        df = fund_service._fetch_nav_history(code)
-        if df.empty or len(df) < 2:
-            return 0.0, 0.0, 0.0
-        observed = fund_service._to_date(df["净值日期"].iloc[-1])
-        if not fund_service.is_current_nav(observed):
-            logger.warning(
-                "nav change %s: last observation %s is not current; refusing to "
-                "report it as today's move",
-                code, observed,
-            )
-            return 0.0, 0.0, 0.0
-        basis = fund_service.total_return_series(df)
-        latest = float(basis.iloc[-1])
-        prev = float(basis.iloc[-2])
-        change_pct = (latest - prev) / prev * 100 if prev else 0.0
-        return latest, prev, change_pct
-    except Exception:
+    detail = _nav_change_detail(code)
+    if detail is None:
         return 0.0, 0.0, 0.0
+    return detail["unit_nav"], detail["prev_unit_nav"], detail["change_pct"]
+
+
+def _series_at(series: list[tuple[date, float, float]], target: date):
+    """series 中 target 当日或此前最近一条 (date, 单位净值, 累计净值)，无则 None。"""
+    found = None
+    for item in series:
+        if item[0] <= target:
+            found = item
+        else:
+            break
+    return found
+
+
+def _lot_attribution(lot: Any, detail: dict[str, Any]) -> dict[str, Any] | None:
+    """单个批次在净值区间 (prev_nav_date, nav_date] 内的归因。
+
+    返回 {contribution, base_value, current_value, held_shares}，或 None
+    表示该批次在区间开始前已卖出、与本区间无关。口径：
+    - 全程持有：贡献 = 份额 × 上一单位净值 × 累计净值涨幅（分红不记亏损，
+      市值 = 份额 × 今日单位净值）；
+    - 区间内买入：只计买入后涨幅，贡献 = 份额 × 买入净值 ×
+      (累计净值_今日/累计净值_买入日 − 1)，买入日无观测时退化为
+      份额 × (今日单位净值 − 买入净值)；base 为买入资本；
+    - 区间内卖出：贡献 = 卖出金额 − 区间初市值（或买入资本），不含区间
+      内现金分红（无到账记录，不推算），current_value = 0（已不持有）；
+    - 买入日晚于最新净值日：尚未进入净值区间，贡献 0，市值按买入净值计；
+    - 卖出日晚于最新净值日：区间内仍持有，按全程/区间买入口径计。
+    批次日期/金额不可解析时抛 ValueError，由调用方记为不可用。
+    """
+    shares = float(lot.shares)
+    buy_nav = float(lot.buy_nav)
+    if not (math.isfinite(shares) and shares > 0 and math.isfinite(buy_nav) and buy_nav > 0):
+        raise ValueError("invalid lot shares/buy_nav")
+    nav_date: date = detail["nav_date"]
+    prev_date: date = detail["prev_nav_date"]
+    unit_nav: float = detail["unit_nav"]
+    prev_unit_nav: float = detail["prev_unit_nav"]
+    series = detail["series"]
+
+    buy_raw = getattr(lot, "buy_date", None)
+    buy_date = fund_service._to_date(buy_raw) if buy_raw else None
+    if buy_raw is not None and buy_date is None:
+        # 空字符串/不可解析的买入日不能当作长期持有。
+        raise ValueError("invalid buy_date")
+    is_sold = bool(getattr(lot, "is_sold", False))
+    sell_date = None
+    sell_amount = None
+    if is_sold:
+        sell_date = fund_service._to_date(getattr(lot, "sell_date", None))
+        if sell_date is None:
+            raise ValueError("sold lot without valid sell_date")
+        if sell_date <= prev_date:
+            return None  # 区间开始前已卖出，与本区间收益无关
+        raw_amount = getattr(lot, "sell_amount", None)
+        sell_amount = float(raw_amount) if raw_amount is not None else None
+        if sell_date <= nav_date and not (
+            sell_amount is not None and math.isfinite(sell_amount) and sell_amount > 0
+        ):
+            raise ValueError("sold lot without valid sell_amount")
+
+    bought_in_interval = buy_date is not None and prev_date < buy_date <= nav_date
+    if buy_date is not None and buy_date > nav_date:
+        if is_sold:
+            return None  # 买入卖出都在净值区间之后，与本区间无关
+        return {
+            "contribution": 0.0,
+            "base_value": 0.0,
+            "current_value": shares * buy_nav,
+            "held_shares": shares,
+            "not_yet_valued": True,
+        }
+    fee = float(getattr(lot, "fee", 0) or 0)
+    if not math.isfinite(fee) or fee < 0:
+        raise ValueError("invalid fee")
+
+    if bought_in_interval:
+        # base 含买入费用，与已实现收益（卖出金额−含费成本）同一口径。
+        base_value = shares * buy_nav + fee
+        start_obs = _series_at(series, buy_date)
+        start_cum = start_obs[2] if start_obs is not None and start_obs[0] == buy_date else None
+    else:
+        base_value = shares * prev_unit_nav
+        start_cum = series[-2][2] if len(series) >= 2 else None
+
+    if is_sold and sell_date is not None and sell_date <= nav_date:
+        # 限定口径：卖出贡献不含区间内现金分红——系统无分红到账记录，
+        # 用累计/单位净值差估算会与全程持有的累计比值口径不一致，不推算。
+        return {
+            "contribution": sell_amount - base_value,
+            "base_value": base_value,
+            "current_value": 0.0,
+            "held_shares": 0.0,
+            "not_yet_valued": False,
+        }
+
+    if bought_in_interval:
+        if start_cum and series:
+            if detail.get("is_etf"):
+                contribution = shares * buy_nav * (series[-1][2] / start_cum - 1)
+            else:
+                # 场外累计净值加法口径：买入后每份收益 = 累计净值增量。
+                contribution = shares * (series[-1][2] - start_cum)
+        else:
+            contribution = shares * (unit_nav - buy_nav)
+        contribution -= fee
+    else:
+        contribution = base_value * detail["change_pct"] / 100
+    return {
+        "contribution": contribution,
+        "base_value": base_value,
+        "current_value": shares * unit_nav,
+        "held_shares": shares,
+        "not_yet_valued": False,
+    }
 
 
 def attribution() -> dict:
-    """收益归因：回答"今天我的组合为什么涨跌"。
+    """收益归因：回答「最近一个净值区间我的组合为什么涨跌」。
 
-    计算口径（严格）：
-        单只贡献 = shares × (今日净值 − 昨日净值)
-        组合今日收益 = Σ 贡献
-        组合收益率   = 组合今日收益 / 组合昨日市值 × 100%
-
-    所有基金类型（含场内 ETF）统一使用**基金净值**：
-      优先用缓存基金列表的 change_pct（昨日净值 = 今日净值 / (1 + change_pct/100)
-      反推）；榜单缺失时取该基金最近两条真实净值（累计净值口径）。
-      如果两者都不可用，该持仓不会进入收益归因。
-    绝不使用 ETF 二级市场收盘价：市场价包含折溢价，不是基金表现。
-
-    返回包含 summary（供未来 AI 每日复盘）与每只基金 contribution_rate。
+    口径（严格）：
+    - 区间由每只基金最近两次真实净值观测日界定 (prev_nav_date, nav_date]；
+    - 市值一律份额 × **单位净值**，累计净值水平绝不乘份额；涨幅优先官方
+      日增长率，场外基金退化为累计净值增量/上一单位净值（加法口径，
+      除息不记亏损且贡献可与市值变化对账），ETF 用累计净值比值；
+    - 按批次处理区间内交易：区间内买入只计买入后涨幅，区间内卖出计
+      卖出金额相对区间初市值的已实现贡献，区间前已卖批次不计；
+    - 净值不可用/批次数据不可解析的持仓不进入收益，summary 标
+      partial/unavailable 并给出 unavailable_count，绝不以 0 冒充；
+    - 榜单 change_pct 仅在该基金无区间内交易歧义（买入/卖出均早于净值日
+      前 15 天）时使用，此时 prev_nav_date 为 None、nav_source="ranking"；
+      历史净值已确认过期/断档时不许榜单绕过。
     """
-    holdings = list_holdings(include_sold=False)
+    lots = list_holdings(include_sold=True)
+    today = date.today()
+    active_lots = [lot for lot in lots if not getattr(lot, "is_sold", False)]
+    sold_candidates = []
+    for lot in lots:
+        if not getattr(lot, "is_sold", False):
+            continue
+        sell_day = fund_service._to_date(getattr(lot, "sell_date", None))
+        # 卖出日不可解析的已卖记录不能静默过滤：纳入并记为不可用。
+        if sell_day is None or sell_day >= today - timedelta(days=_SOLD_LOT_LOOKBACK_DAYS):
+            sold_candidates.append(lot)
+    relevant_lots = active_lots + sold_candidates
 
     empty_summary = {
         "status": "empty",
@@ -815,14 +1061,17 @@ def attribution() -> dict:
         "today_return_pct": 0.0,
         "holding_count": 0,
         "unavailable_count": 0,
+        "unavailable_fund_count": 0,
+        "excluded_count": 0,
+        "not_yet_valued_count": 0,
         "has_stale_nav": False,
         "gainers_count": 0,
         "losers_count": 0,
         "top_gainer_name": None,
         "top_loser_name": None,
-        "note": "场外基金为 T-1 净值，ETF 为场内行情价/收盘价（公开接口获取，可能延迟）",
+        "note": "收益归因按最近两次真实净值观测区间、逐批次计入区间内买卖；市值用单位净值，涨幅用官方日增长率/累计净值增量",
     }
-    if not holdings:
+    if not active_lots and not sold_candidates:
         return {
             "today_return": 0.0,
             "today_return_pct": 0.0,
@@ -833,73 +1082,151 @@ def attribution() -> dict:
             "top_loser": None,
         }
 
-    # 构建 code → (nav, change_pct, 是否为当前数据) 映射（来自缓存基金列表，
-    # 零额外 akshare 调用）。`current` 由交易日历判定：榜单快照本身可能过期。
-    nav_change: dict[str, dict[str, Any]] = {}
+    ranking: dict[str, dict[str, Any]] = {}
     try:
         for f in fund_service._load_fund_list():
-            nav_change[f.code] = {
+            ranking[f.code] = {
                 "nav": f.nav,
                 "change_pct": f.change_pct,
+                "nav_date": fund_service._to_date(f.nav_date),
                 "current": fund_service.is_current_nav(f.nav_date),
             }
     except Exception:
         pass
 
+    lots_by_code: dict[str, list[Any]] = {}
+    for lot in relevant_lots:
+        lots_by_code.setdefault(lot.fund_code, []).append(lot)
+
+    def ranking_detail(code: str, code_lots: list[Any]) -> dict[str, Any] | None:
+        """榜单口径 detail：无真实 prev_nav_date，只允许无区间交易歧义时用。
+
+        歧义 = 买入日不可解析、或买入在净值日前 15 天内（可能落在真实
+        区间内）、或卖出在净值日前 15 天后（可能落在区间内）。
+        更早的卖出在任何 ≤15 天区间下都已排除，不构成歧义。
+        """
+        info = ranking.get(code)
+        if not (
+            info and info["current"] and info["nav_date"] is not None
+            and info["nav"] is not None and info["nav"] > 0
+            and info["change_pct"] is not None
+            and math.isfinite(float(info["change_pct"]))
+            and float(info["change_pct"]) > -100
+        ):
+            return None
+        boundary = info["nav_date"] - timedelta(days=_MAX_NAV_INTERVAL_DAYS)
+        for lot in code_lots:
+            buy_day = fund_service._to_date(getattr(lot, "buy_date", None))
+            if getattr(lot, "buy_date", None) is not None and buy_day is None:
+                return None
+            if buy_day is not None and buy_day > boundary:
+                return None
+            if getattr(lot, "is_sold", False):
+                sell_day = fund_service._to_date(getattr(lot, "sell_date", None))
+                if sell_day is None or sell_day > boundary:
+                    return None
+        nav = float(info["nav"])
+        change_pct = float(info["change_pct"])
+        return {
+            "unit_nav": nav,
+            "prev_unit_nav": nav / (1 + change_pct / 100),
+            "change_pct": change_pct,
+            "nav_date": info["nav_date"],
+            # 内部界定用：歧义判定已保证所有批次在该界之前买入/卖出；
+            # 对外 prev_nav_date 仍为 None，不冒充真实观测日。
+            "prev_nav_date": boundary - timedelta(days=1),
+            "series": [],
+            "is_etf": fund_service._is_etf_code(code),
+        }
+
+    def resolve(code: str) -> tuple[dict[str, Any] | None, str]:
+        code_lots = lots_by_code[code]
+        ranked = ranking_detail(code, code_lots)
+        if ranked is not None:
+            return ranked, "ranking"
+        detail, reason = _nav_change_detail_ex(code)
+        if detail is not None:
+            return detail, "nav_history"
+        # 历史已确认过期/断档时不许榜单绕过；仅取不到时榜单兜底
+        # （此时 ranked 已因歧义为 None，实际不会命中，保留作防御）。
+        if reason == "missing" and ranked is not None:
+            return ranked, "ranking"
+        return None, "unavailable"
+
+    # 历史净值抓取并行化，避免冷缓存串行超时。
+    with ThreadPoolExecutor(max_workers=min(4, len(lots_by_code))) as executor:
+        resolved = dict(zip(lots_by_code, executor.map(resolve, lots_by_code)))
+
     contributions: list[dict] = []
-    total_prev_value = 0.0
+    total_base_value = 0.0
     total_today_value = 0.0
     unavailable_count = 0
+    unavailable_codes: set[str] = set()
+    excluded_count = 0
+    not_yet_valued_count = 0
 
-    for h in holdings:
-        code = h.fund_code
-        shares = float(h.shares)
-
-        if fund_service._is_etf_code(code):
-            nav, prev_nav, change_pct = _etf_nav_change(code)
-        else:
-            info = nav_change.get(code)
-            if (
-                info
-                and info.get("current")
-                and info.get("nav") is not None
-                and info.get("nav", 0) > 0
-                and info.get("change_pct") is not None
-            ):
-                nav = float(info["nav"])
-                change_pct = float(info["change_pct"])
-                denom = 100 + change_pct
-                prev_nav = nav / (denom / 100) if denom > 0 else 0.0
-            else:
-                # 缓存基金列表缺失时，取最近两条真实净值计算涨跌幅。
-                nav, prev_nav, change_pct = _open_fund_nav_change(code)
-
-        nav_stale = not all(
-            isinstance(v, (int, float)) and math.isfinite(v) and v > 0
-            for v in (nav, prev_nav)
-        )
-        if nav_stale:
-            unavailable_count += 1
+    for code, code_lots in lots_by_code.items():
+        detail, nav_source = resolved[code]
+        if detail is None:
+            unavailable_count += len(code_lots)
+            unavailable_codes.add(code)
             continue
-        contribution = shares * (nav - prev_nav)
-        contributions.append(
-            {
-                "fund_code": code,
-                "fund_name": h.fund_name,
-                "fund_type": h.fund_type,
-                "current_value": shares * nav,
-                "nav_stale": nav_stale,
-                "shares": round(shares, 2),
-                "nav": round(nav, 4),
-                "prev_nav": round(prev_nav, 4),
-                "change_pct": round(change_pct, 2),
-                "contribution": contribution,
-            }
-        )
-        total_prev_value += shares * prev_nav
-        total_today_value += shares * nav
+
+        grouped: dict[str, Any] | None = None
+        for lot in code_lots:
+            try:
+                result = _lot_attribution(lot, detail)
+            except (TypeError, ValueError):
+                unavailable_count += 1
+                unavailable_codes.add(code)
+                continue
+            if result is None:
+                excluded_count += 1
+                continue
+            if grouped is None:
+                grouped = {
+                    "fund_code": code,
+                    "fund_name": lot.fund_name,
+                    "fund_type": getattr(lot, "fund_type", ""),
+                    "current_value": 0.0,
+                    "nav_stale": False,
+                    "shares": 0.0,
+                    "nav": round(detail["unit_nav"], 4),
+                    "prev_nav": round(detail["prev_unit_nav"], 4),
+                    "change_pct": round(detail["change_pct"], 2),
+                    "contribution": 0.0,
+                    "nav_date": detail["nav_date"].isoformat(),
+                    "prev_nav_date": (
+                        detail["prev_nav_date"].isoformat()
+                        if nav_source == "nav_history" else None
+                    ),
+                    "nav_source": nav_source,
+                    "not_yet_valued_count": 0,
+                }
+            grouped["contribution"] += result["contribution"]
+            grouped["current_value"] += result["current_value"]
+            grouped["shares"] += result["held_shares"]
+            if result.get("not_yet_valued"):
+                grouped["not_yet_valued_count"] += 1
+                not_yet_valued_count += 1
+            total_base_value += result["base_value"]
+            total_today_value += result["current_value"]
+        if grouped is not None:
+            grouped["shares"] = round(grouped["shares"], 2)
+            contributions.append(grouped)
 
     if not contributions:
+        if unavailable_count == 0:
+            # 全部批次都在区间前已卖出：本区间无持仓收益，非数据不可用。
+            return {
+                "today_return": 0.0,
+                "today_return_pct": 0.0,
+                "yesterday_value": 0.0,
+                "summary": {**empty_summary, "excluded_count": excluded_count},
+                "contributions": [],
+                "top_gainer": None,
+                "top_loser": None,
+            }
         return {
             "today_return": None,
             "today_return_pct": None,
@@ -907,75 +1234,63 @@ def attribution() -> dict:
             "summary": {
                 **empty_summary,
                 "status": "unavailable",
-                "holding_count": len(holdings),
+                "holding_count": len(lots_by_code),
                 "unavailable_count": unavailable_count,
-                "has_stale_nav": unavailable_count > 0,
+                "unavailable_fund_count": len(unavailable_codes),
+                "excluded_count": excluded_count,
+                "has_stale_nav": True,
                 "total_assets": None,
                 "today_return": None,
                 "today_return_pct": None,
-                "note": "持仓净值不可用，未计算组合今日收益",
+                "note": "持仓净值不可用，未计算组合区间收益",
             },
             "contributions": [],
             "top_gainer": None,
             "top_loser": None,
         }
 
-    grouped: dict[str, dict] = {}
-    for c in contributions:
-        code = c["fund_code"]
-        if code not in grouped:
-            grouped[code] = c.copy()
-        else:
-            for key in ("shares", "contribution", "current_value"):
-                grouped[code][key] += c[key]
-            grouped[code]["nav_stale"] |= c["nav_stale"]
-    contributions = list(grouped.values())
     for c in contributions:
         c["contribution"] = round(c["contribution"], 2)
         c["current_value"] = round(c["current_value"], 2)
     today_return = round(sum(c["contribution"] for c in contributions), 2)
     total_abs = sum(abs(c["contribution"]) for c in contributions)
-
-    # contribution_rate = 该基金贡献 / Σ|贡献|（保留正负号，正值=贡献、负值=拖累）
     for c in contributions:
         c["contribution_rate"] = (
             round(c["contribution"] / total_abs, 4) if total_abs > 0 else 0.0
         )
-
     contributions.sort(key=lambda c: c["contribution"], reverse=True)
-
     today_return_pct = (
-        round(today_return / total_prev_value * 100, 2) if total_prev_value > 0 else None
+        round(today_return / total_base_value * 100, 2) if total_base_value > 0 else None
     )
-
     gainers = [c for c in contributions if c["contribution"] > 0]
     losers = [c for c in contributions if c["contribution"] < 0]
-    top_gainer = gainers[0] if gainers else None
-    top_loser = losers[-1] if losers else None
-
     summary = {
         "status": "partial" if unavailable_count else "complete",
         "total_assets": round(total_today_value, 2),
         "today_return": today_return,
         "today_return_pct": today_return_pct,
-        "holding_count": len(contributions),
+        "holding_count": len(contributions) + len(unavailable_codes - {c["fund_code"] for c in contributions}),
         "unavailable_count": unavailable_count,
+        "unavailable_fund_count": len(unavailable_codes),
+        "excluded_count": excluded_count,
+        "not_yet_valued_count": not_yet_valued_count,
         "gainers_count": len(gainers),
         "losers_count": len(losers),
         "top_gainer_name": gainers[0]["fund_name"] if gainers else None,
-        "top_loser_name": top_loser["fund_name"] if top_loser else None,
+        "top_loser_name": losers[-1]["fund_name"] if losers else None,
         "has_stale_nav": unavailable_count > 0,
-        "note": "场外基金为 T-1 净值，ETF 为收盘日线；不可用持仓未计入",
+        "note": empty_summary["note"]
+        + ("；不可用持仓未计入" if unavailable_count else "")
+        + ("；最新净值日后买入的批次尚未进入净值区间，市值按买入净值计" if not_yet_valued_count else ""),
     }
-
     return {
         "today_return": today_return,
         "today_return_pct": today_return_pct,
-        "yesterday_value": round(total_prev_value, 2),
+        "yesterday_value": round(total_base_value, 2),
         "summary": summary,
         "contributions": contributions,
-        "top_gainer": top_gainer,
-        "top_loser": top_loser,
+        "top_gainer": gainers[0] if gainers else None,
+        "top_loser": losers[-1] if losers else None,
     }
 
 
@@ -1518,55 +1833,83 @@ def _fetch_index_return(code: str, start_date: str, end_date: str) -> dict | Non
         return None
 
 
-def _build_overlap_pairs(value_by_code: dict[str, float]) -> tuple[str, list[dict]]:
+def _build_overlap_pairs(
+    value_by_code: dict[str, float],
+) -> tuple[str, list[dict], dict[str, Any]]:
     """基于真实季报十大持仓计算基金之间的底层重叠。
 
-    _fetch_real_holdings 返回 None 时表示数据源不可用；绝不调用
-    get_by_code() 的默认持仓，避免把示例数据当成真实风险结论。
+    返回 (status, pairs, coverage)。coverage 如实披露比较范围：
+    considered_codes（实际纳入，至多 8 只）、truncated_codes（超出上限
+    未纳入）、unavailable_codes（季报持仓取不到）、compared_pair_count、
+    skipped_pairs（每对被跳过的原因：holdings_unavailable /
+    missing_period / period_mismatch）。只要有任何跳过/截断/不可用，
+    status 至多为 "partial"，绝不把部分覆盖标成完整 "available"；
+    无任何可比较对时，报告期不一致标 "period_mismatch"，其余
+    "unavailable"。
 
-    两只基金必须处于**同一报告期**才能比较：拿 2026Q2 的持仓和 2026Q1 的持仓
-    求交集，两个季度之间的正常调仓会被误算成"重叠"。无法确认同期时不出结论。
+    两只基金必须处于**同一报告期**才能比较：跨期求交集会把正常调仓
+    误算成「重叠」。_fetch_real_holdings 返回 None 表示数据源不可用；
+    绝不调用 get_by_code() 的默认持仓冒充真实风险结论。
     """
-    if len(value_by_code) < 2:
-        return "unavailable", []
+    ranked = [code for code, _ in sorted(
+        value_by_code.items(), key=lambda item: item[1], reverse=True
+    )]
+    codes = ranked[:8]
+    coverage: dict[str, Any] = {
+        "total_codes": len(ranked),
+        "considered_codes": codes,
+        "truncated_codes": ranked[8:],
+        "unavailable_codes": [],
+        "compared_pair_count": 0,
+        "significant_pair_count": 0,
+        "skipped_pairs": [],
+    }
+    if len(codes) < 2:
+        return "unavailable", [], coverage
 
     from services import fund_service
 
-    codes = [code for code, _ in sorted(value_by_code.items(), key=lambda item: item[1], reverse=True)[:8]]
     with ThreadPoolExecutor(max_workers=min(4, len(codes))) as executor:
         futures = {code: executor.submit(fund_service._fetch_real_holdings, code) for code in codes}
         holdings_map = {code: future.result() for code, future in futures.items()}
 
-    available_codes = [code for code, rows in holdings_map.items() if rows]
-    if len(available_codes) < 2:
-        return "unavailable", []
-
-    # 每只基金的真实报告期，来自解析后的季度标签；绝不写死年份。
+    coverage["unavailable_codes"] = [code for code in codes if not holdings_map.get(code)]
     as_of_map = {
         code: fund_service._report_as_of(
             f"holdings:{code}", holdings_map[code], fund_service._HOLDINGS_AS_OF, code
         )
-        for code in available_codes
+        for code in codes if holdings_map.get(code)
     }
 
     pairs: list[dict] = []
-    skipped_for_period = 0
-    for index, code_a in enumerate(available_codes):
-        as_of_a = as_of_map.get(code_a)
-        if not as_of_a:
-            skipped_for_period += 1
-            continue
-        rows_a = {str(row.code): (str(row.name), float(row.weight)) for row in holdings_map[code_a] if row.code}
-        for code_b in available_codes[index + 1:]:
-            as_of_b = as_of_map.get(code_b)
-            if not as_of_b or as_of_b != as_of_a:
-                skipped_for_period += 1
+    for index, code_a in enumerate(codes):
+        for code_b in codes[index + 1:]:
+            def skip(reason: str) -> None:
+                coverage["skipped_pairs"].append(
+                    {"fund_a": code_a, "fund_b": code_b, "reason": reason}
+                )
+
+            if not holdings_map.get(code_a) or not holdings_map.get(code_b):
+                skip("holdings_unavailable")
+                continue
+            as_of_a, as_of_b = as_of_map.get(code_a), as_of_map.get(code_b)
+            if not as_of_a or not as_of_b:
+                skip("missing_period")
+                continue
+            if as_of_a != as_of_b:
+                skip("period_mismatch")
                 logger.warning(
                     "overlap skipped %s(%s) vs %s(%s): holdings report periods differ",
                     code_a, as_of_a, code_b, as_of_b,
                 )
                 continue
+            rows_a = {str(row.code): (str(row.name), float(row.weight)) for row in holdings_map[code_a] if row.code}
             rows_b = {str(row.code): (str(row.name), float(row.weight)) for row in holdings_map[code_b] if row.code}
+            if not rows_a or not rows_b:
+                # 季报持仓无股票代码则无法求交集，不能计为已比较。
+                skip("missing_holdings_code")
+                continue
+            coverage["compared_pair_count"] += 1
             shared = sorted(set(rows_a) & set(rows_b))
             if not shared:
                 continue
@@ -1580,10 +1923,19 @@ def _build_overlap_pairs(value_by_code: dict[str, float]) -> tuple[str, list[dic
                     "data_as_of": as_of_a,
                 })
     pairs.sort(key=lambda item: item["overlap_pct"], reverse=True)
-    if not pairs and skipped_for_period:
-        # 有持仓但报告期不一致：这是"无法比较"，不是"没有重叠"。
-        return "period_mismatch", []
-    return "available", pairs[:5]
+    coverage["significant_pair_count"] = len(pairs)
+    incomplete = bool(
+        coverage["skipped_pairs"]
+        or coverage["truncated_codes"]
+        or coverage["unavailable_codes"]
+    )
+    if coverage["compared_pair_count"] == 0:
+        reasons = {item["reason"] for item in coverage["skipped_pairs"]}
+        # 只有确证报告期不同才标 period_mismatch；报告期缺失只是无法确认。
+        if reasons == {"period_mismatch"}:
+            return "period_mismatch", [], coverage
+        return "unavailable", [], coverage
+    return ("partial" if incomplete else "available"), pairs[:5], coverage
 
 
 def insights(period: str = "1M") -> dict:
@@ -1599,7 +1951,12 @@ def insights(period: str = "1M") -> dict:
     attribution_status = attribution_summary.get("status", "complete" if contributions else "empty")
     stale_count = attribution_summary.get("unavailable_count", 0)
     data_status = "ready" if attribution_status == "complete" else attribution_status
-    active_values = {c["fund_code"]: float(c.get("current_value", 0) or 0) for c in contributions}
+    # 当前风险（配置/集中度/重叠）只看仍持有的市值：区间内已卖基金的
+    # 贡献行 current_value=0，不得混入当前持仓集合。
+    active_values = {
+        c["fund_code"]: float(c.get("current_value", 0) or 0)
+        for c in contributions if float(c.get("current_value", 0) or 0) > 0
+    }
     total_value = sum(active_values.values())
 
     top_gainers = [c for c in contributions if c.get("contribution", 0) > 0][:3]
@@ -1626,6 +1983,8 @@ def insights(period: str = "1M") -> dict:
 
     allocation_map: dict[str, dict[str, float]] = {}
     for c in contributions:
+        if float(c.get("current_value", 0) or 0) <= 0:
+            continue
         category = c.get("fund_type") or "其他"
         bucket = allocation_map.setdefault(category, {"value": 0.0, "holding_count": 0})
         bucket["value"] += float(c.get("current_value", 0) or 0)
@@ -1657,7 +2016,7 @@ def insights(period: str = "1M") -> dict:
         concentration_level = "中"
     else:
         concentration_level = "低"
-    overlap_status, overlap_pairs = _build_overlap_pairs(active_values)
+    overlap_status, overlap_pairs, overlap_coverage = _build_overlap_pairs(active_values)
     risk_notes = []
     if attribution_status == "unavailable":
         risk_notes.append("持仓净值不可用，无法判断资产配置和集中度。")
@@ -1669,6 +2028,11 @@ def insights(period: str = "1M") -> dict:
         risk_notes.append(f"最大持仓占比 {max_weight:.1f}%，组合对单只基金依赖较高。")
     if overlap_status == "period_mismatch":
         risk_notes.append("持仓基金的最新报告期不一致，无法跨期比较底层重叠（未输出任何推测值）。")
+    elif overlap_status == "partial":
+        risk_notes.append(
+            "底层重叠仅覆盖部分基金对（其余因报告期不一致、季报不可用或超出比较上限被跳过，"
+            "详见 overlap_coverage），未覆盖部分不作判断。"
+        )
     elif overlap_status != "available":
         risk_notes.append("暂未取得至少两只基金的真实季报十大持仓，无法可靠判断底层重叠。")
 
@@ -1758,6 +2122,7 @@ def insights(period: str = "1M") -> dict:
             "concentration_level": concentration_level,
             "overlap_status": overlap_status,
             "overlap_pairs": overlap_pairs,
+            "overlap_coverage": overlap_coverage,
             "notes": risk_notes,
         },
         "market_comparison": market_results,

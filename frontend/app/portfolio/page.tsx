@@ -773,7 +773,7 @@ export default function PortfolioPage() {
             </>
           ) : (
             <div className="flex h-24 items-center justify-center text-sm text-muted-foreground">
-              {attributionFailed ? "数据暂时不可用，请重新加载。" : "暂无真实持仓数据，无法分析今日收益。"}
+              {attributionFailed ? "数据暂时不可用，请重新加载。" : attribution?.summary.status === "unavailable" ? "持仓净值暂时不可用，今日收益未计算（不是空仓）。" : "暂无真实持仓数据，无法分析今日收益。"}
             </div>
           )}
         </div>

@@ -330,7 +330,9 @@ def test_etf_attribution_uses_nav_not_market_price():
     ):
         latest, prev, change_pct = portfolio_service._etf_nav_change(ETF_CODE)
 
-    assert latest == pytest.approx(2.045)
-    assert prev == pytest.approx(2.03)
+    # 估值口径是单位净值（4.75/4.70），累计净值水平（2.045/2.03）不得乘份额；
+    # 涨幅仍走累计净值比值。
+    assert latest == pytest.approx(4.75)
+    assert prev == pytest.approx(4.70)
     assert change_pct == pytest.approx(0.7389, abs=0.01)
     assert change_pct != pytest.approx(25.0)

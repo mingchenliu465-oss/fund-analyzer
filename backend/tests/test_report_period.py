@@ -216,7 +216,7 @@ def _holdings_stub(period: str):
 
 def test_overlap_pairs_carry_the_real_report_period():
     with patch.object(fund_service, "_fetch_real_holdings", side_effect=_holdings_stub(QUARTER_NEW)):
-        status, pairs = portfolio_service._build_overlap_pairs({"000001": 1000.0, "110022": 500.0})
+        status, pairs, coverage = portfolio_service._build_overlap_pairs({"000001": 1000.0, "110022": 500.0})
 
     assert status == "available"
     assert pairs
@@ -237,7 +237,7 @@ def test_overlap_refuses_to_compare_different_report_periods():
         return items
 
     with patch.object(fund_service, "_fetch_real_holdings", side_effect=_stub):
-        status, pairs = portfolio_service._build_overlap_pairs({"000001": 1000.0, "110022": 500.0})
+        status, pairs, coverage = portfolio_service._build_overlap_pairs({"000001": 1000.0, "110022": 500.0})
 
     assert pairs == []
     assert status == "period_mismatch"

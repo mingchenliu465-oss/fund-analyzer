@@ -105,6 +105,7 @@ export default function PortfolioInsightsPage() {
 
   const { headline, return_explanation: explanation, risk, market_comparison: markets, history } = data;
   const hasHoldings = explanation.contributions.length > 0;
+  const navUnavailable = data.data_status === "unavailable";
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -126,8 +127,8 @@ export default function PortfolioInsightsPage() {
       ) : !hasHoldings ? (
         <div className="rounded-2xl border border-dashed border-border bg-muted/30 p-16 text-center">
           <Target className="mx-auto h-10 w-10 text-muted-foreground/40" />
-          <h2 className="mt-4 text-lg font-semibold">还没有组合数据</h2>
-          <p className="mt-2 text-sm text-muted-foreground">录入真实持仓后，这里会解释每天的收益来源和风险。</p>
+          <h2 className="mt-4 text-lg font-semibold">{navUnavailable ? "持仓净值暂时不可用" : "还没有组合数据"}</h2>
+          <p className="mt-2 text-sm text-muted-foreground">{navUnavailable ? "已有持仓，但净值数据暂时取不到，今日收益未计算（不是空仓）。" : "录入真实持仓后，这里会解释每天的收益来源和风险。"}</p>
           <Link href="/portfolio" className="mt-5 inline-block"><Button className="h-9 rounded-xl">去录入持仓</Button></Link>
         </div>
       ) : (
@@ -166,7 +167,7 @@ export default function PortfolioInsightsPage() {
                 {risk.allocation.map((item) => <div key={item.category}><div className="mb-1 flex justify-between text-xs"><span>{item.category}</span><span className="tabular-nums">{item.weight_pct.toFixed(1)}%</span></div><div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, item.weight_pct)}%` }} /></div></div>)}
               </div>
               {risk.notes.length > 0 && <div className="mt-4 space-y-1 text-xs text-muted-foreground">{risk.notes.map((note) => <p key={note}>· {note}</p>)}</div>}
-              <div className="mt-4 border-t border-border pt-3 text-xs text-muted-foreground">基金底层重叠：{risk.overlap_status === "available" ? `${risk.overlap_pairs.length} 组存在明显重叠` : "暂无足够真实季报数据，暂不判断"}</div>
+              <div className="mt-4 border-t border-border pt-3 text-xs text-muted-foreground">基金底层重叠：{risk.overlap_status === "available" ? `${risk.overlap_coverage?.significant_pair_count ?? risk.overlap_pairs.length} 组存在明显重叠` : risk.overlap_status === "partial" ? `仅部分基金对可比，其中 ${risk.overlap_coverage?.significant_pair_count ?? risk.overlap_pairs.length} 组存在明显重叠（未覆盖部分不作判断）` : risk.overlap_status === "period_mismatch" ? "各基金最新报告期不一致，暂不跨期比较" : "暂无足够真实季报数据，暂不判断"}</div>
             </section>
           </div>
 

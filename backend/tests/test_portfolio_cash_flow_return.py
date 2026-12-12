@@ -136,7 +136,7 @@ def test_insights_compares_actual_snapshot_dates(monkeypatch):
     monkeypatch.setattr(service, "_load_history_and_cash_flows", lambda period: (points, [_lot(MID, 100)]))
     monkeypatch.setattr(service, "portfolio_summary", lambda: {})
     monkeypatch.setattr(service, "attribution", lambda: {})
-    monkeypatch.setattr(service, "_build_overlap_pairs", lambda values: ("unavailable", []))
+    monkeypatch.setattr(service, "_build_overlap_pairs", lambda values: ("unavailable", [], {}))
 
     def fetch(code, start_date, end_date):
         assert (start_date, end_date) == (START, END)

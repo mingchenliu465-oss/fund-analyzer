@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -16,16 +17,22 @@ from services import portfolio_service
 )
 def test_attribution_counts_unavailable_holdings(monkeypatch, codes, status, unavailable_count):
     holdings = [
-        SimpleNamespace(fund_code=code, fund_name=f"基金 {code}", fund_type="股票型", shares=100.0)
+        SimpleNamespace(fund_code=code, fund_name=f"基金 {code}", fund_type="股票型",
+                        shares=100.0, buy_nav=1.0, buy_date="2020-01-01",
+                        is_sold=False, sell_date=None, sell_amount=None)
         for code in codes
     ]
+    today = date.today()
     monkeypatch.setattr(portfolio_service, "list_holdings", lambda include_sold: holdings)
     monkeypatch.setattr(portfolio_service.fund_service, "_load_fund_list", lambda: [])
-    monkeypatch.setattr(portfolio_service.fund_service, "_is_etf_code", lambda code: False)
     monkeypatch.setattr(
-        portfolio_service,
-        "_open_fund_nav_change",
-        lambda code: (1.01, 1.0, 1.0) if code == "A" else (None, None, None),
+        portfolio_service, "_nav_change_detail_ex",
+        lambda code: (
+            ({"unit_nav": 1.01, "prev_unit_nav": 1.0, "change_pct": 1.0,
+              "nav_date": today, "prev_nav_date": today - timedelta(days=1),
+              "series": [(today - timedelta(days=1), 1.0, 1.0), (today, 1.01, 1.01)]}, "ok")
+            if code == "A" else (None, "missing")
+        ),
     )
 
     summary = portfolio_service.attribution()["summary"]
@@ -67,7 +74,7 @@ def test_insights_explains_return_and_marks_missing_market_data(monkeypatch):
             [],
         ),
     )
-    monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", []))
+    monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", [], {}))
     monkeypatch.setattr(portfolio_service, "_fetch_index_return", lambda code, start_date, end_date: None)
 
     result = portfolio_service.insights("1M")
@@ -93,7 +100,7 @@ def _insights_with_attribution(monkeypatch, attribution_result, *, index_return=
         for day in range(1, 7)
     ]
     monkeypatch.setattr(portfolio_service, "_load_history_and_cash_flows", lambda period: (points, []))
-    monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", []))
+    monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", [], {}))
 
     def fetch_index_return(code, start_date, end_date):
         if index_return is None:

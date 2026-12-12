@@ -238,7 +238,7 @@ def test_case_f_expired_ranking_snapshot_is_not_used_for_attribution(calendar):
     with patch.object(portfolio_service, "list_holdings", return_value=[holding]), patch.object(
         portfolio_service.fund_service, "_load_fund_list", return_value=[stale_summary]
     ), patch.object(
-        portfolio_service, "_open_fund_nav_change", return_value=(0.0, 0.0, 0.0)
+        portfolio_service, "_nav_change_detail_ex", return_value=(None, "stale")
     ), patch.object(
         portfolio_service.fund_service, "_is_etf_code", return_value=False
     ):

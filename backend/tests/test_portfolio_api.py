@@ -1,3 +1,4 @@
+from datetime import date
 from types import SimpleNamespace
 
 import pandas as pd
@@ -22,7 +23,11 @@ def client(monkeypatch, tmp_path):
         lambda code: SimpleNamespace(nav=2, nav_date="2026-09-18"),
     )
     monkeypatch.setattr(service.fund_service, "_load_fund_list", lambda: [])
-    monkeypatch.setattr(service, "_open_fund_nav_change", lambda code: (2, 1.9, 100 / 19))
+    monkeypatch.setattr(service, "_nav_change_detail_ex", lambda code: ({
+        "unit_nav": 2, "prev_unit_nav": 1.9, "change_pct": 100 / 19,
+        "nav_date": date(2026, 9, 18), "prev_nav_date": date(2026, 9, 17),
+        "series": [(date(2026, 9, 17), 1.9, 1.9), (date(2026, 9, 18), 2, 2)],
+    }, "ok"))
     # 这里隔离交易日历：本文件验证的是持仓/组合的管道，freshness 判定本身由
     # test_nav_freshness.py 用真实/注入日历单独覆盖。
     monkeypatch.setattr(service.fund_service, "is_current_nav", lambda *_: True)
@@ -57,6 +62,11 @@ def test_holdings_lifecycle_without_implicit_snapshot(client):
     assert client.put(url, json={**PAYLOAD, "notes": "updated"}).json()["notes"] == "updated"
     sold = client.post(url + "/sell", json=dict(sell_date="2026-09-01", sell_amount=200, sell_nav=2))
     assert sold.json()["is_sold"] is True
+    # 已卖记录不按当前净值估值，只展示已实现收益（200 − 含费成本 101）。
+    assert sold.json()["current_value"] is None
+    assert sold.json()["profit"] is None
+    assert sold.json()["realized_profit"] == 99
+    assert client.get(url).json()["current_nav"] is None
     assert client.get("/api/portfolio/holdings").json() == []
     assert len(client.get("/api/portfolio/holdings?include_sold=true").json()) == 1
     assert client.delete(url).status_code == 200

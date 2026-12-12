@@ -117,6 +117,10 @@ class HoldingItem(BaseModel):
     cost: float | None = None
     profit: float | None = None
     profit_pct: float | None = None
+    # 已卖记录的已实现收益（卖出金额 − 含费成本）；未卖为 None。
+    # 已卖记录 current_nav/current_value/profit 恒为 None，不按当前净值估值。
+    realized_profit: float | None = None
+    realized_profit_pct: float | None = None
     # 净值状态：True 表示当前净值不可用（数据源取不到，或数据已过期）。
     # 无论哪种原因，都不得用买入净值 / 上次已知值 / 0 兜底成"当前净值"。
     nav_stale: bool = False

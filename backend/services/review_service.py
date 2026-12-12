@@ -59,14 +59,16 @@ def _build_segments(context: dict) -> list[dict]:
     structure = context.get("structure", {})
 
     # ── 收益与贡献 ──
+    summary_status = (a.get("summary") or {}).get("status") if a else None
     has_holding = bool(a and a.get("contributions"))
     if has_holding and a.get("today_return") is not None:
         tr = a["today_return"]
-        pct = a.get("today_return_pct", 0.0)
+        pct = a.get("today_return_pct")
         up = tr >= 0
+        pct_text = f"（{'+' if up else ''}{pct:.2f}%）" if pct is not None else "（收益率不可用）"
         perf = (
             f"今日组合收益 {'+' if up else ''}{_round_asset(tr)}"
-            f"（{'+' if up else ''}{pct:.2f}%），整体表现"
+            f"{pct_text}，整体表现"
             f"{'上涨' if up else '下跌'}。"
         )
         segments.append(_seg("收益", perf))
@@ -78,6 +80,8 @@ def _build_segments(context: dict) -> list[dict]:
             segments.append(_seg("贡献", f"主要贡献来自 {gainer}。"))
         if loser:
             segments.append(_seg("拖累", f"拖累来自 {loser}。"))
+    elif summary_status == "unavailable":
+        segments.append(_seg("提示", "持仓净值不可用，今日收益未计算（不是空仓）。"))
     elif not has_holding:
         segments.append(_seg("提示", "暂无持仓，今日无收益数据。前往“我的组合”录入持仓后即可生成复盘。"))
 

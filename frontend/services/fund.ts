@@ -282,6 +282,9 @@ export interface HoldingItem {
   cost: number | null;
   profit: number | null;
   profit_pct: number | null;
+  // 已卖记录的已实现收益；已卖时 current_* / profit 恒为 null。
+  realized_profit: number | null;
+  realized_profit_pct: number | null;
 }
 
 export interface HoldingCreate {
@@ -391,6 +394,15 @@ export interface PortfolioInsights {
     concentration_level: string;
     overlap_status: string;
     overlap_pairs: { fund_a: string; fund_b: string; shared_holdings: string[]; overlap_pct: number; data_as_of: string | null }[];
+    overlap_coverage?: {
+      total_codes: number;
+      considered_codes: string[];
+      truncated_codes: string[];
+      unavailable_codes: string[];
+      compared_pair_count: number;
+      significant_pair_count?: number;
+      skipped_pairs: { fund_a: string; fund_b: string; reason: string }[];
+    };
     notes: string[];
   };
   market_comparison: {

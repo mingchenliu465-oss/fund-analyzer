@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,16 +8,29 @@ from services import portfolio_service as service
 from services import review_service
 
 
-def holding(code="000001", shares=100, fund_type="股票型"):
-    return SimpleNamespace(fund_code=code, fund_name=code, shares=shares,
-                           fund_type=fund_type, current_nav=2, buy_nav=1)
+def holding(code="000001", shares=100, fund_type="股票型", **extra):
+    base = dict(fund_code=code, fund_name=code, shares=shares, fund_type=fund_type,
+                current_nav=2, buy_nav=1, buy_date="2020-01-01", is_sold=False,
+                sell_date=None, sell_amount=None)
+    base.update(extra)
+    return SimpleNamespace(**base)
+
+
+def detail(quote):
+    unit, prev, pct = quote
+    if not all(isinstance(v, (int, float)) and v == v and v > 0 for v in (unit, prev)):
+        return None
+    today = date.today()
+    return {"unit_nav": unit, "prev_unit_nav": prev, "change_pct": pct,
+            "nav_date": today, "prev_nav_date": today - timedelta(days=1),
+            "series": [(today - timedelta(days=1), prev, prev),
+                       (today, unit, prev * (1 + pct / 100))]}
 
 
 def calculate(holdings, quotes):
     with patch.object(service, "list_holdings", return_value=holdings), \
          patch.object(service.fund_service, "_load_fund_list", return_value=[]), \
-         patch.object(service, "_open_fund_nav_change", side_effect=lambda code: quotes[code]), \
-         patch.object(service, "_etf_nav_change", side_effect=lambda code: quotes[code]):
+         patch.object(service, "_nav_change_detail_ex", side_effect=lambda code: (detail(quotes[code]), "ok" if detail(quotes[code]) else "missing")):
         return service.attribution()
 
 
