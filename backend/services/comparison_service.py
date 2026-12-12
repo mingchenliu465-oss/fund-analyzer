@@ -38,7 +38,8 @@ def drawdown_episodes(
             "peak_date": high.isoformat(),
             "trough_date": low.isoformat(),
             "recovery_date": recovery.isoformat() if recovery else None,
-            "max_drawdown": round(depth, 4),
+            "max_drawdown": round(depth, 6),
+            "_depth": depth,
             "decline_days": (low - high).days,
             "recovery_days": (recovery - low).days if recovery else None,
             "underwater_days": ((recovery or dates[-1]) - high).days,
@@ -47,7 +48,8 @@ def drawdown_episodes(
         })
 
     for i in range(1, len(values)):
-        if values[i] >= values[peak]:
+        # 连乘浮点微差内触及前高即修复（与 _metrics_from_nav 同一容差）。
+        if values[i] >= values[peak] * (1 - 1e-9):
             if trough != peak:
                 record(dates[i])
             # 触及前高即修复。峰顶平台取最后一天，谷底并列则保留首次。
@@ -57,11 +59,14 @@ def drawdown_episodes(
     if trough != peak:
         record(None)
 
-    episodes.sort(key=lambda event: (event["max_drawdown"], event["peak_date"]))
+    # 按未舍入深度排序，避免舍入并列时真正的最大回撤落榜。
+    episodes.sort(key=lambda event: (event["_depth"], event["peak_date"]))
+    for event in episodes:
+        del event["_depth"]
     return episodes[:top_n]
 
 
-def _common_results(sample: pd.DataFrame, is_etf: bool | None) -> dict:
+def _common_results(sample: pd.DataFrame, is_etf: bool | None, own_dates=None) -> dict:
     # 区间收益沿用完整历史上连乘的指数。直接取累计净值比值会稀释分红后的收益。
     index = sample["总收益指数"].astype(float)
     dates = sample["净值日期"]
@@ -73,20 +78,33 @@ def _common_results(sample: pd.DataFrame, is_etf: bool | None) -> dict:
     if span > 0:
         try:
             annualized = round(ratio ** (365.25 / span) - 1, 4)
+            if not math.isfinite(annualized):
+                annualized = None
         except OverflowError:
             annualized = None
 
     # 交集可能剔除分红日。沿用完整历史连乘的指数，按交集日期剔除跨缺口收益，
     # 与 total_return / drawdown_episodes 同一序列同一口径。
+    # 交集剔除了本基金自己的观测日时，跨越被剔除日的步进确知是
+    # 多日收益（不依赖交易日历是否加载），必须剔除出单日样本。
+    gap_positions = set()
+    if own_dates is not None:
+        own = sorted(own_dates)
+        import bisect as _bisect
+        for i in range(1, len(days)):
+            j = _bisect.bisect_right(own, days[i - 1])
+            if j < len(own) and own[j] < days[i]:
+                gap_positions.add(i)
     risk = fund_service._metrics_from_nav(
-        sample, "", is_etf=is_etf, use_precomputed_index=True
+        sample, "", is_etf=is_etf, use_precomputed_index=True,
+        extra_gap_positions=gap_positions,
     )
     return {
         "metrics": {
-            "total_return": round(ratio - 1, 4),
+            "total_return": round(ratio - 1, 4) if math.isfinite(ratio) else None,
             "annualized_return": annualized,
             "annualized_volatility": round(risk.volatility, 4) if risk.volatility is not None else None,
-            "max_drawdown": round(risk.max_drawdown, 4),
+            "max_drawdown": round(risk.max_drawdown, 6),
             # 计算依据：峰谷日期与 max_drawdown 同一次计算（_metrics_from_nav），
             # 无回撤时为 None；前端展开卡只展示，不从回撤事件反推。
             "max_drawdown_peak_date": risk.max_drawdown_peak_date,
@@ -119,9 +137,11 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
             "status": "available" if usable else "unavailable",
             "unavailable_reason": None,
             "nav_status": entry.get("nav_status"),
-            "data_start": frame["净值日期"].iloc[0].date().isoformat() if usable else None,
-            "data_end": frame["净值日期"].iloc[-1].date().isoformat() if usable else None,
-            "observations_total": len(frame) if usable else 0,
+            # 不可用也如实报告已取得的观测数与覆盖日期；取数失败
+            # （frame 为 None）时数量未知为 None，不补零冒充确认无数据。
+            "data_start": frame["净值日期"].iloc[0].date().isoformat() if frame is not None and len(frame) else None,
+            "data_end": frame["净值日期"].iloc[-1].date().isoformat() if frame is not None and len(frame) else None,
+            "observations_total": len(frame) if frame is not None else None,
             "observations_in_range": 0,
             "observations_common": 0,
             "dropped_by_intersection": 0,
@@ -136,6 +156,11 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
             row["unavailable_reason"] = entry.get("unavailable_reason") or "有效净值观测不足，无法参与比较"
             continue
 
+        # 按观测日统一：同日不同时刻是同一观测日，结束日非零
+        # 时刻不能被排除。同日多条保留最后一条。
+        frame = frame.assign(
+            **{"净值日期": pd.to_datetime(frame["净值日期"]).dt.normalize()}
+        ).drop_duplicates(subset=["净值日期"], keep="last")
         mask = frame["净值日期"] <= pd.Timestamp(as_of)
         if start is not None:
             mask &= frame["净值日期"] >= pd.Timestamp(start)
@@ -166,7 +191,7 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
         row["dropped_by_intersection"] = len(selected) - len(common)
         if reason is None:
             sample = selected.loc[selected["净值日期"].isin(common)].reset_index(drop=True)
-            row.update(_common_results(sample, is_etf))
+            row.update(_common_results(sample, is_etf, own_dates=selected["净值日期"].dt.date.tolist()))
 
     return {
         "status": "ok" if reason is None else "not_comparable",
@@ -186,6 +211,7 @@ def compare_cleaned(entries: list[dict], range_key: str, as_of: date) -> dict:
             "年化波动率剔除跨缺口的多日收益，单日样本数见 volatility_sample_count，少于 2 个时波动率为空。",
             "归一化曲线起点为 100，仅展示同区间的相对走势。",
             "回撤事件按自然日计时，未修复时只统计至最后一个共同观测日，不推导预计恢复日。",
+            "duplicates_removed/invalid_rows_removed 只统计比较层清洗移除的行；上游取数阶段已过滤的行不在此计数内。",
             "本比较不构成买卖建议。",
         ],
     }
@@ -209,7 +235,12 @@ def _load_entry(code: str, name: str | None) -> dict:
             # 按代码查取数结局，避免并发请求把另一只基金的失败原因带进来。
             fetch = fund_service.last_nav_fetch_status(code)
             if fetch["status"] == "failed":
-                entry["unavailable_reason"] = f"净值数据获取失败：{fetch['reason']}"
+                # reason 含上游异常原文（可能带内部地址/参数），
+                # 只回传异常类型，不泄露原文。
+                kind = str(fetch["reason"] or "").split(":", 1)[0].strip()
+                entry["unavailable_reason"] = (
+                    f"净值数据获取失败：{kind}" if kind else "净值数据获取失败"
+                )
             elif fetch["status"] == "empty":
                 entry["unavailable_reason"] = "数据源无该基金净值数据"
             else:

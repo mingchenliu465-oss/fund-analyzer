@@ -145,17 +145,14 @@ export function buildWorkbenchReport({
       fund.data_start && fund.data_end
         ? `${fund.data_start} — ${fund.data_end}`
         : "未登记";
-    // 不可用基金的观测计数是后端占位 0（清洗后可能实际有观测），
-    // 不能写成真实零值，统一标未登记。
-    const counts =
-      fund.status === "unavailable"
-        ? ["未登记", "未登记", "未登记", "未登记"]
-        : [
-            String(fund.observations_total),
-            String(fund.observations_in_range),
-            String(fund.observations_common),
-            String(fund.dropped_by_intersection),
-          ];
+    // observations_total 为 null 表示取数失败、数量未知，不补零；
+    // 不可用基金若已取得观测，后端如实报告真实计数。
+    const counts = [
+      fund.observations_total == null ? "未知" : String(fund.observations_total),
+      String(fund.observations_in_range),
+      String(fund.observations_common),
+      String(fund.dropped_by_intersection),
+    ];
     lines.push(
       `| ${cell(fundLabel(fund))} | ${fundStatusLabel(fund)} | ${coverage} | ${navStatusLabel(fund.nav_status)} | ${counts.join(" | ")} |`
     );

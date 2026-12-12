@@ -66,7 +66,7 @@ function makeResult(): ComparisonResult {
         nav_status: null,
         data_start: null,
         data_end: null,
-        observations_total: 0,
+        observations_total: null,
         observations_in_range: 0,
         observations_common: 0,
         dropped_by_intersection: 0,
@@ -167,13 +167,13 @@ describe("buildWorkbenchReport", () => {
     );
   });
 
-  it("不可用基金观测计数标未登记，不写占位零值", () => {
+  it("取数失败基金全部观测标未知，不写占位零值", () => {
     const report = buildWorkbenchReport({ result: makeResult(), exportedAt: EXPORTED_AT });
     const row = report
       .split("\n")
       .find((line) => line.includes("161725（名称未知）"));
-    expect(row).toContain("未登记 | 未登记 | 未登记 | 未登记");
-    expect(row).not.toContain("| 0 |");
+    expect(row).toContain("未登记 | 未登记 | 未知 | 0 | 0 | 0 |");
+    
   });
 
   it("净值滞后异常区分自身覆盖终点与共同区间指标截止", () => {

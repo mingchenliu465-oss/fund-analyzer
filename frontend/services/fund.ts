@@ -1073,7 +1073,7 @@ export interface ComparisonFund {
   nav_status: string | null;
   data_start: string | null;
   data_end: string | null;
-  observations_total: number;
+  observations_total: number | null;
   observations_in_range: number;
   observations_common: number;
   dropped_by_intersection: number;

@@ -1699,6 +1699,7 @@ def _metrics_from_nav(
     is_etf: bool | None = None,
     *,
     use_precomputed_index: bool = False,
+    extra_gap_positions: set[int] | None = None,
 ) -> FundMetrics:
     """基于净值序列计算风险指标。
 
@@ -1731,12 +1732,22 @@ def _metrics_from_nav(
     if not all(math.isfinite(value) and value > 0 for value in nav):
         raise ValueError("累计净值包含非正或非有限值，无法计算风险指标")
     dates = nav_df["净值日期"] if "净值日期" in nav_df.columns else None
-    returns = daily_returns(basis, dates).values
+    returns_series = daily_returns(basis, dates)
+    if extra_gap_positions:
+        # 调用方确知某些步进跨越了被剔除的观测日（如共同区间交集
+        # 剔除分红日）：即使交易日历不可用，这步也是多日收益，
+        # 不能当单日样本。下标为 nav_df 中的行位置。
+        positions = [nav_df.index[i] for i in sorted(extra_gap_positions)
+                     if 0 <= i < len(nav_df)]
+        returns_series = returns_series.drop(index=positions, errors="ignore")
+    returns = returns_series.values
     # 单日样本不足 2 个（净值稀疏或跨缺口剔除后）：波动率/夏普
     # 无定义，返回 None 而不是拿多日收益凑样本；回撤仍可计算。
     volatility = (
         float(returns.std() * (252**0.5)) if len(returns) >= 2 else None
     )
+    if volatility is not None and not math.isfinite(volatility):
+        volatility = None  # 极端指数比值溢出时如实不可用，不输出 inf
 
     # 最大回撤（同时记峰谷下标，供计算依据披露峰谷日期）。取舍与
     # comparison_service.drawdown_episodes 一致：触及前高即修复、峰顶
@@ -1747,8 +1758,10 @@ def _metrics_from_nav(
     max_dd_peak_index: int | None = None
     max_dd_trough_index: int | None = None
     for index, v in enumerate(nav):
-        if v >= peak:
-            peak = v
+        # 连乘浮点微差内触及前高即视为修复（与 drawdown_episodes
+        # 同一 1e-9 相对容差），否则真实修复会被标成长期未修复。
+        if v >= peak * (1 - 1e-9):
+            peak = max(peak, v)
             peak_index = index
         dd = (peak - v) / peak
         if dd > max_dd:

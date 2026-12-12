@@ -149,7 +149,7 @@ def test_one_available_fund_has_no_common_dates():
     assert result["common_start_date"] is None and result["common_end_date"] is None
     a, b = result["funds"]
     assert a["observations_common"] == 0 and a["dropped_by_intersection"] == 25
-    assert b["nav_status"] == "stale" and b["observations_total"] == 0
+    assert b["nav_status"] == "stale" and b["observations_total"] == 1  # 不可用也如实报真实观测数
     assert all(f["metrics"] is None for f in result["funds"])
 
 
@@ -205,7 +205,7 @@ def test_drawdown_depth_order_duration_and_open_episode():
         },
         {
             "peak_date": "2024-01-10", "trough_date": "2024-01-11",
-            "recovery_date": None, "max_drawdown": -0.0496,
+            "recovery_date": None, "max_drawdown": -0.049587,
             "decline_days": 1, "recovery_days": None, "underwater_days": 2,
             "recovered": False, "note": "截至数据结束日（2024-01-12）尚未恢复至前高",
         },
@@ -300,3 +300,76 @@ def test_comparison_api_unavailable_fund_reason(monkeypatch):
     assert failed["status"] == "unavailable"
     assert "TimeoutError" in failed["unavailable_reason"]
     assert failed["name"] is None  # 名录为空时不编造名称
+
+
+def test_intersection_gap_excluded_from_volatility_without_calendar(monkeypatch):
+    # 交易日历未加载时，交集剔除的观测日确知造成多日步进，
+    # 不能当单日收益计入波动率（日历可用与否结果必须一致）。
+    monkeypatch.setattr(fund_service, "_CACHE", {})
+    days = _dates(21)
+    values = [1.0, 1.05, 1.1] + [1.1] * 18
+    a = _frame(list(zip(days, values)))
+    b = _flat([d for i, d in enumerate(days) if i != 1])
+    result = compare_cleaned([_entry("A", a), _entry("B", b)], "ALL", days[-1])
+    metrics = result["funds"][0]["metrics"]
+    assert metrics["annualized_volatility"] == 0.0
+    assert metrics["volatility_sample_count"] == 18
+
+
+def test_drawdown_recovery_within_float_tolerance():
+    days = _dates(25)
+    raw = pd.DataFrame({
+        "净值日期": days,
+        "单位净值": [1.0, 0.91, 1.0] + [1.0] * 22,
+        "累计净值": [1.0, 0.91, 1.0] + [1.0] * 22,
+    })
+    frame, _, _ = overview_service.clean_nav(raw, is_etf=False)
+    result = compare_cleaned(
+        [_entry("A", frame), _entry("B", _flat(days))], "ALL", days[-1]
+    )
+    episode = result["funds"][0]["drawdown_episodes"][0]
+    assert episode["recovered"] is True
+    assert episode["recovery_date"] == days[2].isoformat()
+
+
+def test_intersection_normalizes_timestamps_to_observation_days():
+    days = _dates(20)
+    a = _flat(days)
+    b = _flat(days)
+    b["净值日期"] = b["净值日期"] + pd.Timedelta(hours=15)
+    result = compare_cleaned([_entry("A", a), _entry("B", b)], "ALL", days[-1])
+    assert result["common_observations"] == 20
+    assert result["status"] == "ok"
+
+
+def test_episodes_sorted_by_unrounded_depth():
+    days = _dates(25)
+    values = [10, 9, 10, 8.9999, 10, 8.9998, 10, 8.9997, 10] + [10] * 16
+    episodes = drawdown_episodes(days, [float(v) for v in values])
+    assert episodes[0]["trough_date"] == days[7].isoformat()
+
+
+def test_unavailable_fund_reports_real_observation_count():
+    days = _dates(25)
+    one = _frame([(days[0], 1.0)])
+    result = compare_cleaned(
+        [_entry("A", one), _entry("B", _flat(days))], "ALL", days[-1]
+    )
+    fund = result["funds"][0]
+    assert fund["status"] == "unavailable"
+    assert fund["observations_total"] == 1
+    assert fund["data_start"] == fund["data_end"] == days[0].isoformat()
+    missing = compare_cleaned(
+        [_entry("A", None), _entry("B", _flat(days))], "ALL", days[-1]
+    )["funds"][0]
+    assert missing["observations_total"] is None
+
+
+def test_extreme_index_volatility_unavailable_not_inf():
+    days = _dates(20)
+    values = [1e-300] + [1.0] * 19
+    a = _frame(list(zip(days, values)))
+    result = compare_cleaned(
+        [_entry("A", a, is_etf=True), _entry("B", _flat(days))], "ALL", days[-1]
+    )
+    assert result["funds"][0]["metrics"]["annualized_volatility"] is None
