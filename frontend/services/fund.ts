@@ -985,6 +985,22 @@ export async function getReturnRanking(code: string): Promise<ReturnRanking> {
   );
 }
 
+// 每个请求流独立维护序号，仅允许最新发起的请求写回结果。
+export function createLatestRequestGuard(): {
+  next(): number;
+  isLatest(token: number): boolean;
+} {
+  let latest = 0;
+  return {
+    next() {
+      return ++latest;
+    },
+    isLatest(token: number) {
+      return token > 0 && token === latest;
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers (presentational but commonly used alongside service data)
 // ---------------------------------------------------------------------------

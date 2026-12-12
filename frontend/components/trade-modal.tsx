@@ -25,12 +25,13 @@ export function TradeModal({
   onConfirmEdit,
 }: TradeModalProps) {
   const today = new Date().toISOString().slice(0, 10);
+  const initialSellNav = holding.current_nav != null ? String(holding.current_nav) : "";
+  const formKey = `${mode}:${holding.id}`;
+  const [formOwner, setFormOwner] = useState(formKey);
 
   // ── Sell form state ──
   const [sellDate, setSellDate] = useState(today);
-  const [sellNav, setSellNav] = useState(
-    holding.current_nav != null ? String(holding.current_nav) : ""
-  );
+  const [sellNav, setSellNav] = useState(initialSellNav);
   const [useManualAmount, setUseManualAmount] = useState(false);
   const [sellAmount, setSellAmount] = useState("");
 
@@ -41,6 +42,21 @@ export function TradeModal({
   const [shares, setShares] = useState(String(holding.shares));
   const [fee, setFee] = useState(String(holding.fee));
   const [notes, setNotes] = useState(holding.notes ?? "");
+
+  // 弹窗实例复用时，仅在持仓或模式切换后重置两组表单，保留同一笔的用户输入。
+  if (formOwner !== formKey) {
+    setFormOwner(formKey);
+    setSellDate(today);
+    setSellNav(initialSellNav);
+    setUseManualAmount(false);
+    setSellAmount("");
+    setBuyDate(holding.buy_date);
+    setBuyAmount(String(holding.buy_amount));
+    setBuyNav(String(holding.buy_nav));
+    setShares(String(holding.shares));
+    setFee(String(holding.fee));
+    setNotes(holding.notes ?? "");
+  }
 
   // Auto-calc sell amount from shares × sell NAV (preview; backend is authoritative)
   const sellNavNum = parseFloat(sellNav);

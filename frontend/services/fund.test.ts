@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   countConclusions,
+  createLatestRequestGuard,
   fetchUntilNonEmpty,
   formatCurrency,
   formatPercent,
@@ -18,6 +19,31 @@ import {
   sumNullable,
   type PortfolioOverview,
 } from "./fund";
+
+// 持仓页周期切换/连续刷新竞态：旧响应（成功或失败）不得覆盖新选择。
+describe("createLatestRequestGuard", () => {
+  it("请求序号逐次递增，只有最新发出的序号有效", () => {
+    const guard = createLatestRequestGuard();
+    expect(guard.isLatest(0)).toBe(false);
+    const first = guard.next();
+    expect(guard.isLatest(first)).toBe(true);
+    const second = guard.next();
+    expect(second).toBe(first + 1);
+    expect(guard.isLatest(first)).toBe(false);
+    expect(guard.isLatest(second)).toBe(true);
+    expect(guard.isLatest(second + 1)).toBe(false);
+  });
+
+  it("不同请求流的序号互不影响", () => {
+    const history = createLatestRequestGuard();
+    const attribution = createLatestRequestGuard();
+    const historyToken = history.next();
+    const attributionToken = attribution.next();
+    history.next();
+    expect(history.isLatest(historyToken)).toBe(false);
+    expect(attribution.isLatest(attributionToken)).toBe(true);
+  });
+});
 
 describe("resolvePortfolioOverviewState", () => {
   const portfolio: PortfolioOverview = {

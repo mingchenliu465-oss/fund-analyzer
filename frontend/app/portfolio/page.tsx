@@ -35,6 +35,7 @@ import {
   PortfolioHistoryPoint,
   PortfolioHistoryPeriod,
   AttributionResult,
+  createLatestRequestGuard,
   getRealPortfolio,
   getAllHoldings,
   getPortfolioHistory,
@@ -109,19 +110,29 @@ export default function PortfolioPage() {
   const [attributionFailed, setAttributionFailed] = useState(false);
   const skippedInitialHistoryRefresh = useRef(false);
   const skippedInitialAttributionRefresh = useRef(false);
+  const historyRequests = useRef(createLatestRequestGuard());
+  const attributionRequests = useRef(createLatestRequestGuard());
+  const portfolioRequests = useRef(createLatestRequestGuard());
+  const historyRequestPeriod = useRef<PortfolioHistoryPeriod | null>(null);
 
   const fetchPortfolio = useCallback(() => {
+    const guard = portfolioRequests.current;
+    const token = guard.next();
     setLoading(true);
     setError(null);
     Promise.all([getRealPortfolio(), getAllHoldings()])
       .then(([summary, all]) => {
+        if (!guard.isLatest(token)) return;
         setPortfolio(summary);
         setSoldHoldings(all.filter((h) => h.is_sold));
       })
       .catch(() => {
+        if (!guard.isLatest(token)) return;
         setError("加载持仓失败：数据暂时不可用，请重新加载。");
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (guard.isLatest(token)) setLoading(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -129,20 +140,33 @@ export default function PortfolioPage() {
     return () => window.clearTimeout(timer);
   }, [fetchPortfolio]);
 
+  // 仅在周期切换或卸载时失效，避免首次持仓返回时误丢弃进行中的历史请求。
+  useEffect(() => {
+    return () => {
+      historyRequestPeriod.current = null;
+    };
+  }, [historyPeriod]);
+
   // 拉取资产历史走势（周期切换或持仓变化后刷新）
   useEffect(() => {
-    // The initial request already starts on mount. Do not repeat it when the
-    // portfolio summary arrives a moment later.
+    // 首次持仓返回时跳过重复请求，若同时切换了周期则仍需拉取新周期。
     if (portfolio && !skippedInitialHistoryRefresh.current) {
       skippedInitialHistoryRefresh.current = true;
-      return;
+      if (historyRequestPeriod.current === historyPeriod) return;
     }
+    historyRequestPeriod.current = historyPeriod;
+    const guard = historyRequests.current;
+    const token = guard.next();
+    const isCurrent = () =>
+      guard.isLatest(token) && historyRequestPeriod.current === historyPeriod;
     getPortfolioHistory(historyPeriod)
       .then((points) => {
+        if (!isCurrent()) return;
         setHistoryData(points);
         setHistoryFailed(false);
       })
       .catch(() => {
+        if (!isCurrent()) return;
         setHistoryData([]);
         setHistoryFailed(true);
       });
@@ -154,12 +178,16 @@ export default function PortfolioPage() {
       skippedInitialAttributionRefresh.current = true;
       return;
     }
+    const guard = attributionRequests.current;
+    const token = guard.next();
     getPortfolioAttribution()
       .then((r) => {
+        if (!guard.isLatest(token)) return;
         setAttribution(r);
         setAttributionFailed(false);
       })
       .catch(() => {
+        if (!guard.isLatest(token)) return;
         setAttribution(null);
         setAttributionFailed(true);
       });
@@ -1103,6 +1131,7 @@ export default function PortfolioPage() {
       {/* Trade modal (sell / edit) */}
       {modal && (
         <TradeModal
+          key={`${modal.type}-${modal.holding.id}`}
           open
           mode={modal.type}
           holding={modal.holding}
