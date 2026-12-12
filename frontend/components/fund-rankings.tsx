@@ -13,7 +13,7 @@ export function FundRankings({ funds }: FundRankingsProps) {
     return (
       <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
         <p className="text-sm">暂无排行数据</p>
-        <p className="mt-1 text-xs">数据源暂时不可用，请稍后重试</p>
+        <p className="mt-1 text-xs">当前没有可展示的排行结果</p>
       </div>
     );
   }

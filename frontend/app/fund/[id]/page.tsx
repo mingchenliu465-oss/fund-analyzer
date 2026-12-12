@@ -187,6 +187,8 @@ export default function FundDetailPage() {
     data: peers = [],
     isLoading: peersLoading,
     isError: peersError,
+    isFetching: peersFetching,
+    refetch: peersRefetch,
   } = useQuery({
     queryKey: ["peers", code],
     queryFn: () => getPeerComparisonPatient(code),
@@ -686,13 +688,21 @@ export default function FundDetailPage() {
         </h2>
         <p className="mt-2 text-xs text-muted-foreground">与相同类型基金的近一年收益、风险指标对比</p>
         <div className="mt-3">
-          {peersLoading ? (
+          {peersError ? (
+            <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+              <p>同类对比加载失败</p>
+              <button
+                type="button"
+                onClick={() => peersRefetch()}
+                disabled={peersFetching}
+                className="font-medium text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {peersFetching ? "重试中…" : "重试"}
+              </button>
+            </div>
+          ) : peersLoading ? (
             <div className="flex h-[260px] items-center justify-center text-sm text-muted-foreground">
               加载中…
-            </div>
-          ) : peersError ? (
-            <div className="flex h-[260px] items-center justify-center text-sm text-muted-foreground">
-              数据暂时不可用，请重新加载。
             </div>
           ) : (
             <PeerComparison data={peers} targetCode={fund.code} />

@@ -680,26 +680,29 @@ export async function getFundRankings(limit = 10): Promise<FundSummary[]> {
 }
 
 // 冷启动时后端榜单快照先是空的、随后才刷新出数据：空结果不等于"没有数据"。
-// 最多尝试 5 次、每次间隔 5 秒，拿到首个非空结果就返回；中间的请求错误先吞掉，
-// 全部尝试仍为空才返回最后一次的结果（空数组），由页面如实显示暂无数据。
-async function fetchUntilNonEmpty<T>(
+// 默认最多尝试 5 次、每次间隔 5 秒，拿到首个非空结果就返回。
+// 尝试结束后，曾成功响应则返回空数组；全部请求失败则抛出最后一次错误，由页面显示错误态。
+export async function fetchUntilNonEmpty<T>(
   fn: () => Promise<T[]>,
   attempts = 5,
   delayMs = 5000
 ): Promise<T[]> {
-  let last: T[] = [];
+  let hasSucceeded = false;
+  let lastError: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
-      last = await fn();
-      if (last.length > 0) return last;
-    } catch {
-      // 冷启动中后端可能还没起来，继续下一次尝试。
+      const result = await fn();
+      if (result.length > 0) return result;
+      hasSucceeded = true;
+    } catch (error) {
+      lastError = error;
     }
     if (i < attempts - 1) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
-  return last;
+  if (hasSucceeded) return [];
+  throw lastError;
 }
 
 export async function getFundRankingsPatient(limit = 10): Promise<FundSummary[]> {

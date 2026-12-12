@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
   countConclusions,
+  fetchUntilNonEmpty,
   formatCurrency,
   formatPercent,
   formatPercentValue,
@@ -15,6 +16,53 @@ import {
   shouldRetryFundDetail,
   sumNullable,
 } from "./fund";
+
+// 排行/同类冷启动等待：成功空响应是真空，全部失败必须抛错，
+// 否则页面会把后端不可用误报成「暂无数据」且无重试入口。
+describe("fetchUntilNonEmpty 区分真空与失败", () => {
+  it("首试非空立即返回，不再重试", async () => {
+    const fn = vi.fn(async () => [1]);
+    await expect(fetchUntilNonEmpty(fn, 3, 0)).resolves.toEqual([1]);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("先空后非空，拿到非空结果立即返回", async () => {
+    const fn = vi.fn(async () => [1]).mockResolvedValueOnce([]);
+    await expect(fetchUntilNonEmpty(fn, 3, 0)).resolves.toEqual([1]);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("全部请求成功但结果为空，尝试完后返回空数组", async () => {
+    const fn = vi.fn(async () => [] as number[]);
+    await expect(fetchUntilNonEmpty(fn, 3, 0)).resolves.toEqual([]);
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+
+  it("全部请求失败，抛出最后一次错误", async () => {
+    const lastError = new Error("最后一次失败");
+    const fn = vi
+      .fn(async () => [1])
+      .mockRejectedValueOnce(new Error("首次失败"))
+      .mockRejectedValueOnce(lastError);
+    await expect(fetchUntilNonEmpty(fn, 2, 0)).rejects.toBe(lastError);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("先失败后成功返回空数组，不抛错", async () => {
+    const fn = vi.fn(async () => [] as number[]).mockRejectedValueOnce(new Error("首次失败"));
+    await expect(fetchUntilNonEmpty(fn, 2, 0)).resolves.toEqual([]);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("先成功返回空数组后失败，仍返回空数组", async () => {
+    const fn = vi
+      .fn(async () => [] as number[])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("最后一次失败"));
+    await expect(fetchUntilNonEmpty(fn, 2, 0)).resolves.toEqual([]);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("realizedProfit", () => {
   it("按卖出金额与成本计算盈亏，收益率以百分数表示", () => {

@@ -116,7 +116,13 @@ export default function HomePage() {
 
   // ── React Query: 数据请求自动缓存、去重、后台更新 ──
 
-  const { data: rankings = [], isError: rankingsFailed } = useQuery({
+  const {
+    data: rankings = [],
+    isError: rankingsFailed,
+    isPending: rankingsPending,
+    isFetching: rankingsFetching,
+    refetch: rankingsRefetch,
+  } = useQuery({
     queryKey: ["rankings", 8],
     queryFn: () => getFundRankingsPatient(8),
     staleTime: STALE_TIME.rankings,
@@ -381,7 +387,23 @@ export default function HomePage() {
             </Link>
           </div>
           <div className="mt-2">
-            <FundRankings funds={rankings} />
+            {rankingsFailed ? (
+              <div className="flex flex-col items-center justify-center gap-2 py-10 text-muted-foreground">
+                <p className="text-sm">排行数据加载失败</p>
+                <button
+                  type="button"
+                  onClick={() => rankingsRefetch()}
+                  disabled={rankingsFetching}
+                  className="text-sm font-medium text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {rankingsFetching ? "重试中…" : "重试"}
+                </button>
+              </div>
+            ) : rankingsPending && rankings.length === 0 ? (
+              <div className="py-10 text-center text-sm text-muted-foreground">加载中…</div>
+            ) : (
+              <FundRankings funds={rankings} />
+            )}
           </div>
         </div>
 
