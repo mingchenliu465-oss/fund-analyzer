@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   ArrowRight,
   BarChart3,
@@ -105,15 +104,6 @@ const PORTFOLIO_SUBTITLES = {
   ready: "真实持仓数据",
 } as const;
 
-const MARKET_INDEX_CODE_BY_NAME: Record<string, string> = {
-  上证指数: "sh000001",
-  深证成指: "sz399001",
-  沪深300: "sh000300",
-  创业板指: "sz399006",
-  中证500: "sh000905",
-  中证全债: "H11001",
-};
-
 function RefreshNotice({
   name,
   hasData = true,
@@ -149,11 +139,92 @@ function RefreshNotice({
   );
 }
 
-export default function HomePage() {
-  const [query, setQuery] = useState("");
-  const { suggestions, searchError, isRetryingSearch, retrySearch } =
-    useFundSearch(query, 6);
+// 骨架屏：role=status + sr-only 文案 + motion-safe 脉冲，替代纯文字「加载中…」，
+// 减少布局跳动且尊重减少动效偏好（improve/frontend 批次 A 摘取）。
+function Loading({ label }: { label: string }) {
+  return (
+    <div role="status" className="space-y-3 px-1 py-6 motion-safe:animate-pulse">
+      <span className="sr-only">正在加载{label}</span>
+      <div className="h-6 w-2/3 bg-muted" />
+      <div className="h-4 bg-muted" />
+      <div className="h-4 w-4/5 bg-muted" />
+    </div>
+  );
+}
 
+// 搜索框壳（improve/frontend 批次 A）：开合状态、失焦关闭、Esc 关闭、44px 高、
+// 移动端 16px 字号防 iOS 聚焦缩放；状态机嫁接 V4 hook——失败保留后端原话+重试，
+// 只补「正在搜索/未找到匹配」中间态。回车不直跳任何基金。
+function FundSearch() {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const { suggestions, searchError, isSearching, isRetryingSearch, retrySearch } =
+    useFundSearch(query, 6);
+  const term = query.trim();
+
+  return (
+    <form
+      role="search"
+      className="relative mt-6 max-w-xl"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setOpen(false);
+      }}
+      onSubmit={(event) => event.preventDefault()}
+    >
+      <Search className="pointer-events-none absolute left-0 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+      <input
+        type="search"
+        aria-label="搜索基金代码或名称"
+        value={query}
+        autoComplete="off"
+        placeholder="输入基金代码 / 名称，例如 000001 或 华夏成长"
+        className="h-11 w-full border-0 border-b border-border bg-transparent pl-6 text-base shadow-none outline-none placeholder:text-muted-foreground/60 focus:border-foreground sm:text-sm"
+        onFocus={() => setOpen(true)}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          setOpen(true);
+        }}
+      />
+      {open && term && (
+        <div className="absolute z-20 mt-2 w-full border border-border bg-background p-1 shadow-lg">
+          {searchError ? (
+            <FundSearchError
+              message={searchError}
+              onRetry={retrySearch}
+              isRetrying={isRetryingSearch}
+            />
+          ) : suggestions.length > 0 ? (
+            suggestions.map((fund) => (
+              <Link
+                key={fund.code}
+                prefetch={false}
+                href={`/fund/${fund.code}`}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setQuery("");
+                  setOpen(false);
+                }}
+                className="flex items-center justify-between gap-3 px-3 py-3 text-sm hover:bg-muted focus:bg-muted"
+              >
+                <span className="min-w-0 truncate font-medium">{fund.name}</span>
+                <span className="shrink-0 text-muted-foreground">{fund.code}</span>
+              </Link>
+            ))
+          ) : (
+            <p role="status" className="p-3 text-sm text-muted-foreground">
+              {isSearching ? "正在搜索…" : "未找到匹配的基金"}
+            </p>
+          )}
+        </div>
+      )}
+    </form>
+  );
+}
+
+export default function HomePage() {
   // ── React Query: 数据请求自动缓存、去重、后台更新 ──
 
   const {
@@ -244,7 +315,7 @@ export default function HomePage() {
           </div>
           <div className="shrink-0 text-left sm:text-right">
             <div className="text-xs text-muted-foreground">
-              {todayLabel}
+              <span suppressHydrationWarning>{todayLabel}</span>
               {marketStatus && (
                 <span className="font-medium text-foreground"> · {marketStatus.status}</span>
               )}
@@ -266,40 +337,86 @@ export default function HomePage() {
           />
         )}
 
-        <div className="relative mt-6 max-w-xl">
-          <div className="relative">
-            <Search className="absolute left-0 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入基金代码 / 名称，例如 000001 或 华夏成长"
-              className="h-11 rounded-none border-0 border-b border-border bg-transparent pl-6 text-base shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0"
-            />
-          </div>
-          {searchError && (
-            <FundSearchError
-              message={searchError}
-              onRetry={retrySearch}
-              isRetrying={isRetryingSearch}
-            />
-          )}
-          {suggestions.length > 0 && (
-            <div className="absolute z-20 mt-2 w-full border border-border bg-background p-1 shadow-lg">
-              {suggestions.map((fund) => (
-                <Link
-                  key={fund.code}
-                  href={`/fund/${fund.code}`}
-                  onClick={() => setQuery("")}
-                  className="flex items-center justify-between px-3 py-2.5 text-sm hover:bg-muted"
-                >
-                  <span className="font-medium">{fund.name}</span>
-                  <span className="text-muted-foreground">{fund.code}</span>
-                </Link>
-              ))}
-            </div>
-          )}
-        </div>
+        <FundSearch />
       </header>
+
+      {/* 市场指数：全宽网格（improve/frontend 批次 A），保留 V4 标题/「今日收盘」标注/错误处理 */}
+      <section className="mt-8" aria-label="市场指数表现">
+        <div className="border-b border-border pb-3">
+          <h2 className="text-xl font-semibold" style={{ fontFamily: SERIF }}>
+            市场指数表现
+          </h2>
+          <p className="mt-1 text-xs text-muted-foreground">主要宽基指数收盘情况</p>
+        </div>
+        {indicesFailed && marketIndices.length > 0 && (
+          <RefreshNotice
+            name="市场指数"
+            updatedAt={indicesUpdatedAt}
+            isFetching={indicesFetching}
+            refetch={indicesRefetch}
+          />
+        )}
+        {indicesPending ? (
+          <Loading label="市场指数" />
+        ) : marketIndices.length > 0 ? (
+          <div className="mt-2 grid grid-cols-2 gap-px border border-border bg-border min-[370px]:grid-cols-3 xl:grid-cols-6">
+            {marketIndices.map((item) => {
+              // 涨跌为 0 用中性色、不带箭头：后端 up 布尔会把 0 染成红色上涨。
+              const tone =
+                item.change > 0
+                  ? "text-positive"
+                  : item.change < 0
+                    ? "text-negative"
+                    : "text-muted-foreground";
+              const cell = (
+                <>
+                  <span className="block truncate text-sm">{item.name}</span>
+                  <span className="block text-[11px] text-muted-foreground">今日收盘</span>
+                  <span
+                    className="mt-1 block text-xl font-semibold tabular-nums"
+                    style={{ fontFamily: SERIF }}
+                  >
+                    {item.value}
+                  </span>
+                  <span
+                    className={`mt-0.5 inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${tone}`}
+                  >
+                    {item.change > 0 ? (
+                      <TrendingUp className="h-3 w-3" />
+                    ) : item.change < 0 ? (
+                      <TrendingDown className="h-3 w-3" />
+                    ) : null}
+                    {formatPercent(item.change * 0.01)}
+                  </span>
+                </>
+              );
+              const cellClass =
+                "bg-background px-3 py-3 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/20";
+              // code 为空（服务层回填也无此指数）时不渲染链接，避免链到 /market/。
+              return item.code ? (
+                <Link
+                  key={item.code}
+                  prefetch={false}
+                  href={`/market/${item.code}`}
+                  aria-label={`查看${item.name}市场详情`}
+                  className={cellClass}
+                >
+                  {cell}
+                </Link>
+              ) : (
+                <div key={item.name} className={cellClass}>
+                  {cell}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center py-8 text-muted-foreground">
+            <p className="text-sm">{indicesFailed ? "数据暂时不可用，请重新加载。" : "暂无真实指数数据。"}</p>
+            <p className="mt-1 text-xs">未使用任何替代数据</p>
+          </div>
+        )}
+      </section>
 
       <section className="mt-8">
         <h2 className="border-b border-foreground pb-3 text-xl font-semibold" style={{ fontFamily: SERIF }}>
@@ -348,9 +465,9 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* 我的组合总览 + 市场指数表现 */}
-      <section className="mt-10 grid gap-10 lg:grid-cols-3">
-        <div className="min-w-0 lg:col-span-2">
+      {/* 我的组合总览 */}
+      <section className="mt-10">
+        <div className="min-w-0">
           <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-3">
             <div>
               <h2 className="text-xl font-semibold" style={{ fontFamily: SERIF }}>
@@ -378,7 +495,7 @@ export default function HomePage() {
             />
           )}
           {portfolioState === "loading" ? (
-            <div className="py-12 text-center text-sm text-muted-foreground">加载中…</div>
+            <Loading label="组合总览" />
           ) : portfolioState === "error" ? (
             <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
               <PieChart className="mb-3 h-10 w-10 opacity-30" />
@@ -414,75 +531,15 @@ export default function HomePage() {
           ) : null}
         </div>
 
-        <div className="min-w-0">
-          <div className="border-b border-border pb-3">
-            <h2 className="text-xl font-semibold" style={{ fontFamily: SERIF }}>
-              市场指数表现
-            </h2>
-            <p className="mt-1 text-xs text-muted-foreground">主要宽基指数收盘情况</p>
-          </div>
-          {indicesFailed && marketIndices.length > 0 && (
-            <RefreshNotice
-              name="市场指数"
-              updatedAt={indicesUpdatedAt}
-              isFetching={indicesFetching}
-              refetch={indicesRefetch}
-            />
-          )}
-          {indicesPending ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
-          ) : marketIndices.length > 0 ? (
-            <div className="mt-2">
-              {marketIndices.map((item) => (
-                <Link
-                  key={item.name}
-                  href={`/market/${item.code || MARKET_INDEX_CODE_BY_NAME[item.name]}`}
-                  aria-label={`查看${item.name}市场详情`}
-                  className="flex items-center justify-between gap-4 border-b border-border/60 py-2.5 transition-colors last:border-0 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/20"
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate text-sm">{item.name}</span>
-                    <span className="block text-[11px] text-muted-foreground">今日收盘</span>
-                  </span>
-                  <span className="flex shrink-0 items-baseline gap-2.5">
-                    <span
-                      className="text-xl font-semibold tabular-nums"
-                      style={{ fontFamily: SERIF }}
-                    >
-                      {item.value}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${
-                        item.up ? "text-positive" : "text-negative"
-                      }`}
-                    >
-                      {item.up ? (
-                        <TrendingUp className="h-3 w-3" />
-                      ) : (
-                        <TrendingDown className="h-3 w-3" />
-                      )}
-                      {formatPercent(item.change * 0.01)}
-                    </span>
-                  </span>
-                </Link>
-              ))}
-            </div>
-          ) : (
-            <div className="flex flex-col items-center justify-center py-8 text-muted-foreground">
-              <p className="text-sm">{indicesFailed ? "数据暂时不可用，请重新加载。" : "暂无真实指数数据。"}</p>
-              <p className="mt-1 text-xs">未使用任何替代数据</p>
-            </div>
-          )}
-        </div>
       </section>
 
-      {/* 热门基金排行榜 + 最近浏览 */}
+      {/* 近一年收益排行 + 最近浏览 */}
       <section className="mt-10 grid gap-10 lg:grid-cols-3">
         <div className="min-w-0 lg:col-span-2">
           <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-3">
             <div>
               <h2 className="text-xl font-semibold" style={{ fontFamily: SERIF }}>
-                热门基金排行榜
+                近一年收益排行
               </h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 {rankingsFailed && rankings.length === 0 ? "数据暂时不可用，请重新加载。" : "按近一年收益排序"}
@@ -518,7 +575,7 @@ export default function HomePage() {
                 </button>
               </div>
             ) : rankingsPending && rankings.length === 0 ? (
-              <div className="py-10 text-center text-sm text-muted-foreground">加载中…</div>
+              <Loading label="基金排行" />
             ) : (
               <FundRankings funds={rankings} />
             )}
