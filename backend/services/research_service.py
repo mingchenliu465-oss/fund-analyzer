@@ -84,38 +84,41 @@ def _calendar_returns(frame: pd.DataFrame, frequency: str, as_of: date) -> list[
     return results
 
 
+def _comparison_metrics(benchmark: dict) -> dict:
+    """共同区间可比指标：基金与基准同起止日，超额已在 overview 内算好。
+
+    绝不能用基金自身区间收益（period_return/fund_return）减基准收益，
+    两端日期不同时差值没有同区间含义（审计批3第4条）。
+    """
+    return {
+        "comparable_fund_return": benchmark["fund_return"],
+        "benchmark_return": benchmark["period_return"],
+        "excess_return": benchmark["excess_return"],
+        "common_start_date": benchmark["common_start_date"],
+        "common_end_date": benchmark["common_end_date"],
+    }
+
+
 def performance(code: str, period: ResearchPeriod, as_of: date | None = None) -> dict:
     today = as_of or datetime.now().date()
     base = overview_service.overview(code, period, today)
     selected, _, _, _ = select_nav(code, period, today)
     annualized = annualized_return(selected)
-    fund_return = base["metrics"]["period_return"]
-    benchmark_return = base["benchmark"]["period_return"]
-    excess = (
-        round(fund_return - benchmark_return, 4)
-        if fund_return is not None and benchmark_return is not None
-        else None
-    )
+    benchmark = base["benchmark"]
 
     comparisons = []
     for item_period in ALL_PERIODS:
         item = overview_service.overview(code, item_period, today)
         item_selected, _, _, _ = select_nav(code, item_period, today)
-        item_fund = item["metrics"]["period_return"]
-        item_benchmark = item["benchmark"]["period_return"]
         comparisons.append(
             {
                 "period": item_period.value,
                 "status": item["metric_status"],
                 "sample_count": item["sample_count"],
-                "fund_return": item_fund,
+                # fund_return/annualized 是基金自身区间口径，与共同区间分开标注。
+                "fund_return": item["metrics"]["period_return"],
                 "annualized_return": annualized_return(item_selected),
-                "benchmark_return": item_benchmark,
-                "excess_return": (
-                    round(item_fund - item_benchmark, 4)
-                    if item_fund is not None and item_benchmark is not None
-                    else None
-                ),
+                **_comparison_metrics(item["benchmark"]),
             }
         )
 
@@ -125,10 +128,9 @@ def performance(code: str, period: ResearchPeriod, as_of: date | None = None) ->
         "period": period.value,
         "metric_status": base["metric_status"],
         "metrics": {
-            "period_return": fund_return,
+            "period_return": base["metrics"]["period_return"],
             "annualized_return": annualized,
-            "benchmark_return": benchmark_return,
-            "excess_return": excess,
+            **_comparison_metrics(benchmark),
         },
         "curve": base["curve"],
         "annual_returns": _calendar_returns(selected, "year", today),
@@ -138,16 +140,19 @@ def performance(code: str, period: ResearchPeriod, as_of: date | None = None) ->
             "data_start": base["data_start"],
             "data_end": base["data_end"],
             "sample_count": base["sample_count"],
-            "matched_samples": base["benchmark"]["matched_samples"],
+            "matched_samples": benchmark["matched_samples"],
+            "common_start_date": benchmark["common_start_date"],
+            "common_end_date": benchmark["common_end_date"],
             "quality_status": base["quality_status"],
         },
         "source": base["source"],
-        "benchmark_source": base["benchmark"]["source"],
+        "benchmark_source": benchmark["source"],
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "definitions": [
-            "区间累计收益 = 区间末累计净值 / 区间初累计净值 - 1。",
-            "年化收益按首末真实日期做几何年化，365.25 天为一年；短区间年化不代表全年实际收益。",
-            "超额收益 = 基金区间收益 - 沪深300参考基准共同日期收益，不是基金合同基准超额。",
+            "基金自身区间累计收益 = 所选区间末累计净值 / 所选区间初累计净值 - 1，起止日为 dataStart 和 dataEnd。",
+            "年化收益按基金自身区间首末真实日期做几何年化，365.25 天为一年；短区间年化不代表全年实际收益。",
+            "共同区间为基金与沪深300参考基准对齐后的首末共同交易日（commonStartDate 至 commonEndDate），共同交易日不足两日时不计算可比收益。",
+            "超额收益 = 共同区间基金收益 - 共同区间沪深300参考基准收益，两者使用完全相同的起止日，相减后舍入，不是基金合同基准超额。",
             "自然年/月首期若没有上一期期末基准，则仅计算所选区间内的收益并标记为不完整。",
         ],
     }

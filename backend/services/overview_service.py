@@ -82,6 +82,7 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
     sample_count = len(selected)
 
     metrics = _empty_metrics()
+    # 基金自身区间收益使用 data_start 至 data_end，不受基准覆盖范围影响。
     if sample_count >= 2:
         nav = selected["累计净值"].astype(float)
         metrics["period_return"] = round(float(nav.iloc[-1] / nav.iloc[0] - 1), 4)
@@ -123,6 +124,10 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
         "status": "unavailable",
         "source": BENCHMARK_SOURCE,
         "period_return": None,
+        "fund_return": None,
+        "excess_return": None,
+        "common_start_date": None,
+        "common_end_date": None,
         "matched_samples": 0,
         "fund_only_dates": 0,
         "benchmark_only_dates": 0,
@@ -171,10 +176,17 @@ def overview(code: str, period: ResearchPeriod, as_of: date | None = None) -> di
                 }
                 for idx, row in aligned.iterrows()
             ]
-            benchmark["period_return"] = round(
-                float(aligned["benchmark"].iloc[-1] / benchmark_base - 1), 4
+            # 两端均使用共同交易日，超额收益在相减后统一舍入。
+            fund_return = float(aligned["fund"].iloc[-1] / fund_base - 1)
+            benchmark_return = float(aligned["benchmark"].iloc[-1] / benchmark_base - 1)
+            benchmark.update(
+                status="available",
+                fund_return=round(fund_return, 4),
+                period_return=round(benchmark_return, 4),
+                excess_return=round(fund_return - benchmark_return, 4),
+                common_start_date=aligned.index[0].date().isoformat(),
+                common_end_date=aligned.index[-1].date().isoformat(),
             )
-            benchmark["status"] = "available"
         else:
             benchmark["status"] = "insufficient"
             benchmark["note"] += " 所选区间共同交易日不足，未计算基准收益。"

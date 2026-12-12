@@ -129,7 +129,9 @@ class ResearchPeriod(str, Enum):
 class OverviewMetrics(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    period_return: float | None = Field(default=None, alias="periodReturn")
+    period_return: float | None = Field(
+        default=None, alias="periodReturn", description="基金自身区间（dataStart 至 dataEnd）累计收益"
+    )
     volatility: float | None = None
     max_drawdown: float | None = Field(default=None, alias="maxDrawdown")
     sharpe: float | None = None
@@ -149,6 +151,10 @@ class BenchmarkComparison(BaseModel):
     status: str
     source: str
     period_return: float | None = Field(default=None, alias="periodReturn")
+    fund_return: float | None = Field(default=None, alias="fundReturn")
+    excess_return: float | None = Field(default=None, alias="excessReturn")
+    common_start_date: str | None = Field(default=None, alias="commonStartDate")
+    common_end_date: str | None = Field(default=None, alias="commonEndDate")
     matched_samples: int = Field(alias="matchedSamples")
     fund_only_dates: int = Field(alias="fundOnlyDates")
     benchmark_only_dates: int = Field(alias="benchmarkOnlyDates")
@@ -192,8 +198,11 @@ class PerformanceMetrics(BaseModel):
 
     period_return: float | None = Field(default=None, alias="periodReturn")
     annualized_return: float | None = Field(default=None, alias="annualizedReturn")
+    comparable_fund_return: float | None = Field(default=None, alias="comparableFundReturn")
     benchmark_return: float | None = Field(default=None, alias="benchmarkReturn")
     excess_return: float | None = Field(default=None, alias="excessReturn")
+    common_start_date: str | None = Field(default=None, alias="commonStartDate")
+    common_end_date: str | None = Field(default=None, alias="commonEndDate")
 
 
 class PerformancePeriod(BaseModel):
@@ -204,8 +213,11 @@ class PerformancePeriod(BaseModel):
     sample_count: int = Field(alias="sampleCount")
     fund_return: float | None = Field(default=None, alias="fundReturn")
     annualized_return: float | None = Field(default=None, alias="annualizedReturn")
+    comparable_fund_return: float | None = Field(default=None, alias="comparableFundReturn")
     benchmark_return: float | None = Field(default=None, alias="benchmarkReturn")
     excess_return: float | None = Field(default=None, alias="excessReturn")
+    common_start_date: str | None = Field(default=None, alias="commonStartDate")
+    common_end_date: str | None = Field(default=None, alias="commonEndDate")
 
 
 class DataCoverage(BaseModel):
@@ -213,6 +225,8 @@ class DataCoverage(BaseModel):
 
     data_start: str | None = Field(default=None, alias="dataStart")
     data_end: str | None = Field(default=None, alias="dataEnd")
+    common_start_date: str | None = Field(default=None, alias="commonStartDate")
+    common_end_date: str | None = Field(default=None, alias="commonEndDate")
     sample_count: int = Field(alias="sampleCount")
     matched_samples: int = Field(alias="matchedSamples")
     quality_status: str = Field(alias="qualityStatus")
