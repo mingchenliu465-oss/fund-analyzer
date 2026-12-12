@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FutureTimeoutError
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from threading import Lock, Thread
+from threading import BoundedSemaphore, Lock, Thread
 from typing import Any, Callable, TypeVar
 
 import akshare as ak
@@ -245,6 +245,9 @@ _NAV_HISTORY_TIMEOUT = 15
 # 常超过默认 3 秒；只给这两路放宽到 20 秒，其余调用不放大。
 _PORTFOLIO_TIMEOUT = 20
 
+# 限制进程内实际在途的调用数，包括调用方已超时但上游仍未返回的线程。
+_AKSHARE_SLOTS = BoundedSemaphore(8)
+
 _AkExecute = TypeVar("_AkExecute")
 
 
@@ -259,18 +262,30 @@ def _call_akshare(func: Callable[..., _AkExecute], *args: Any, timeout: int = _A
     这样可以避免 VPN 或代理导致的无限挂起。
     """
     future: Future[_AkExecute] = Future()
+    slots = _AKSHARE_SLOTS
 
     def _runner() -> None:
         try:
-            result = func(*args, **kwargs)
+            try:
+                result = func(*args, **kwargs)
+            finally:
+                # 调用方超时无法终止线程，只有上游真正结束后才能归还名额。
+                slots.release()
             if not future.done():
                 future.set_result(result)
         except Exception as exc:
             if not future.done():
                 future.set_exception(exc)
 
-    thread = Thread(target=_runner, daemon=True)
-    thread.start()
+    if not slots.acquire(blocking=False):
+        name = getattr(func, "__name__", repr(func))
+        raise TimeoutError(f"akshare call {name} rejected: too many in-flight calls")
+    try:
+        thread = Thread(target=_runner, daemon=True)
+        thread.start()
+    except BaseException:
+        slots.release()
+        raise
     try:
         return future.result(timeout=timeout)
     except _FutureTimeoutError:
