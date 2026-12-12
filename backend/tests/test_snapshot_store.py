@@ -175,3 +175,15 @@ def test_load_all_prefers_captured_at_as_generation_time(monkeypatch):
     assert data["rankings"]["captured_at"] == captured.isoformat()
     assert data["holdings:000001"]["updated_at"] == written.isoformat()
     assert data["holdings:000001"]["captured_at"] is None
+
+
+def test_load_all_commits_schema_ddl_before_marking_ready(monkeypatch):
+    """load_all 先行时 DDL 必须提交，否则关连接回滚补列而就绪标记已置位，
+    后续 save 跳过补列、INSERT 引用不存在的 captured_at 永久失败。"""
+    conn = _FakeConn(rows=[])
+    monkeypatch.setattr(snapshot_store, "_connect", lambda: conn)
+    monkeypatch.setattr(snapshot_store, "_SCHEMA_READY", False)
+    assert snapshot_store.load_all() == {}
+    assert any("ADD COLUMN IF NOT EXISTS captured_at" in s for s, _ in conn.executed)
+    assert conn.committed
+    assert snapshot_store._SCHEMA_READY is True

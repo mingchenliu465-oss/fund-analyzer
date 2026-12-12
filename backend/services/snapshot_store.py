@@ -11,6 +11,7 @@ sectors:{code}）落到一张 fa_snapshots 表里，启动预热时再灌回内�
 
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,17 +29,26 @@ _CAPTURED_AT_DDL = (
 
 
 _SCHEMA_READY = False
+_SCHEMA_LOCK = threading.Lock()
 
 
-def _ensure_schema(cur) -> None:
+def _ensure_schema(cur, conn) -> None:
     # ALTER 即使列已存在也要拿表锁，只在进程内首次读写时执行一次；
-    # 服务重启（或快照库轮换后新进程）会重新确保。
+    # 服务重启（或快照库轮换后新进程）会重新确保。DDL 必须先提交
+    # 再标记就绪：load_all 若只执行不提交，关连接时 ALTER 会被
+    # 回滚，而就绪标记已置位，后续 save 跳过补列、INSERT 引用
+    # 不存在的 captured_at 将永久失败。锁保证并发首次读写只有一个
+    # 线程执行 DDL，其余线程等它提交后再继续。
     global _SCHEMA_READY
     if _SCHEMA_READY:
         return
-    cur.execute(_TABLE_DDL)
-    cur.execute(_CAPTURED_AT_DDL)
-    _SCHEMA_READY = True
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY:
+            return
+        cur.execute(_TABLE_DDL)
+        cur.execute(_CAPTURED_AT_DDL)
+        conn.commit()
+        _SCHEMA_READY = True
 
 
 def _connect():
@@ -67,7 +77,7 @@ def load_all() -> dict[str, dict[str, Any]]:
         if conn is None:
             return {}
         with conn.cursor() as cur:
-            _ensure_schema(cur)
+            _ensure_schema(cur, conn)
             cur.execute(
                 "SELECT key, payload, updated_at, captured_at FROM fa_snapshots"
             )
@@ -114,7 +124,7 @@ def save(
         from psycopg.types.json import Jsonb
 
         with conn.cursor() as cur:
-            _ensure_schema(cur)
+            _ensure_schema(cur, conn)
             cur.execute(
                 # updated_at 保持"实际写入时刻"语义（now()），版本比较
                 # 只看 captured_at；严格 > 保证同版本不互覆。
