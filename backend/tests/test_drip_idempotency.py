@@ -182,8 +182,15 @@ def test_write_lock_precedes_duplicate_check(snapshot, monkeypatch):
     monkeypatch.setattr(portfolio_service, "get_connection", traced_connection)
     portfolio_service.auto_drip(_plan())
     sql = [" ".join(stmt.upper().split()) for stmt in statements]
-    first_read = next(i for i, stmt in enumerate(sql) if "FROM HOLDINGS" in stmt)
-    assert "BEGIN IMMEDIATE" in sql[:first_read]
+    # 查重与插入必须同处一个 BEGIN IMMEDIATE 事务：锁后、提交前
+    # 完成全部 SELECT/INSERT，中途不得出现 COMMIT/ROLLBACK。
+    begin = next(i for i, stmt in enumerate(sql) if stmt.startswith("BEGIN IMMEDIATE"))
+    commit = next(i for i, stmt in enumerate(sql) if stmt.startswith("COMMIT"))
+    assert begin < commit
+    inside = sql[begin + 1:commit]
+    assert any("FROM HOLDINGS" in stmt for stmt in inside)
+    assert any(stmt.startswith("INSERT INTO HOLDINGS") for stmt in inside)
+    assert not any(stmt.startswith(("COMMIT", "ROLLBACK")) for stmt in inside)
     snapshot.assert_called_once_with()
 
 
@@ -209,3 +216,24 @@ def test_concurrent_submissions_create_one_batch(snapshot, monkeypatch):
     _assert_all_duplicates(replay)
     assert _holdings() == [(d, 100, 0) for d in DATES]
     snapshot.assert_called_once_with()
+
+
+def test_replay_after_notes_edit_still_deduplicates(snapshot):
+    # 备注可编辑，不能作为唯一定投身份：改备注后重放原请求不得重复生成。
+    portfolio_service.auto_drip(_plan())
+    with closing(database.get_connection()) as conn:
+        conn.execute("UPDATE holdings SET notes = '已核对'")
+        conn.commit()
+    _assert_all_duplicates(portfolio_service.auto_drip(_plan()))
+    assert len(_holdings()) == len(DATES)
+
+
+def test_different_fund_same_terms_is_not_a_duplicate(snapshot):
+    portfolio_service.auto_drip(_plan(fund_code="000001"))
+    result = portfolio_service.auto_drip(_plan(fund_code="000002"))
+    assert result["created"] == len(DATES)
+    with closing(database.get_connection()) as conn:
+        codes = [row[0] for row in conn.execute(
+            "SELECT fund_code FROM holdings ORDER BY fund_code, buy_date"
+        )]
+    assert codes == ["000001"] * len(DATES) + ["000002"] * len(DATES)

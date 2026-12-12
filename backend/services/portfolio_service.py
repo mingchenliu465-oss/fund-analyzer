@@ -1085,12 +1085,17 @@ def auto_drip(data: DripCreate) -> dict:
         conn.execute("BEGIN IMMEDIATE")
         for d in dates:
             notes = data.notes or f"自动定投 {d}"
+            # 幂等键在生成时落库、之后不可变：用户编辑备注/金额后
+            # 重放原请求仍能命中，不会重复生成。无键的旧记录/手动
+            # 持仓回退到自然键（代码+日期+金额+备注）查重。
+            drip_key = f"{upper}|{d}|{data.amount:.10g}|{notes}"
             existing = conn.execute(
                 """SELECT 1 FROM holdings
-                   WHERE upper(fund_code) = upper(?) AND buy_date = ?
-                     AND buy_amount = ? AND notes = ?
+                   WHERE drip_key = ?
+                      OR (drip_key IS NULL AND upper(fund_code) = upper(?)
+                          AND buy_date = ? AND buy_amount = ? AND notes = ?)
                    LIMIT 1""",
-                [data.fund_code, d, data.amount, notes],
+                [drip_key, data.fund_code, d, data.amount, notes],
             ).fetchone()
             # 已卖出持仓同样参与查重，重复原因优先于本次净值异常。
             if existing is not None:
@@ -1100,10 +1105,10 @@ def auto_drip(data: DripCreate) -> dict:
                 continue
             nav, shares = orders[d]
             cur = conn.execute(
-                """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO holdings (fund_code, fund_name, fund_type, buy_date, buy_amount, buy_nav, shares, fee, notes, drip_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [data.fund_code, fund_name, data.fund_type, d,
-                 data.amount, nav, shares, data.fee, notes],
+                 data.amount, nav, shares, data.fee, notes, drip_key],
             )
             row = conn.execute("SELECT * FROM holdings WHERE id = ?", [cur.lastrowid]).fetchone()
             created.append(_holding_no_nav(_row_to_dict(row)))

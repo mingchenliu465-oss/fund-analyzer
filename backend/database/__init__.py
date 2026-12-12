@@ -35,7 +35,8 @@ def init_db() -> None:
             sell_amount REAL,
             sell_amount_auto REAL,
             sell_nav REAL,
-            created_at TEXT DEFAULT (datetime('now','localtime'))
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            drip_key TEXT
         );
 
         CREATE TABLE IF NOT EXISTS portfolio_snapshots (
@@ -54,6 +55,9 @@ def init_db() -> None:
     }
     if "sell_amount_auto" not in columns:
         conn.execute("ALTER TABLE holdings ADD COLUMN sell_amount_auto REAL")
+    if "drip_key" not in columns:
+        # 定投幂等键：生成时写入、之后不可变，备注被编辑也不影响查重。
+        conn.execute("ALTER TABLE holdings ADD COLUMN drip_key TEXT")
     conn.commit()
     conn.close()
 
