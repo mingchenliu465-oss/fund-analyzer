@@ -1,116 +1,740 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, ChartNoAxesCombined, CircleHelp, Maximize2, Minimize2, RefreshCw, Search, Star } from "lucide-react";
-import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { analyze, demoPoints, normalizePoints } from "./analytics";
-import styles from "./workbench.module.css";
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { Link2, RefreshCw, Search, X } from "lucide-react";
+import {
+  apiErrorMessage,
+  getComparison,
+  searchFunds,
+  type ComparisonFund,
+  type ComparisonRange,
+} from "@/services/fund";
+import {
+  MAX_FUNDS,
+  MIN_FUNDS,
+  RANGE_OPTIONS,
+  buildChartRows,
+  buildWorkbenchSearch,
+  commonIntervalLabel,
+  formatGeneratedAt,
+  formatMetricPercent,
+  fundStatusLabel,
+  limitingFundNotes,
+  metricTone,
+  navStatusLabel,
+  normalizeCode,
+  parseWorkbenchParams,
+  rangeLabel,
+  requestedIntervalLabel,
+} from "./workbench-logic";
 
-type Fund = { code: string; name: string; type: string };
-const initialFunds: Fund[] = [
-  { code: "510300", name: "沪深300 ETF", type: "ETF" },
-  { code: "510500", name: "中证500 ETF", type: "ETF" },
-  { code: "159915", name: "创业板 ETF", type: "ETF" },
-  { code: "000001", name: "华夏成长混合", type: "混合型" },
-];
-const ranges = [{ label: "1个月", months: 1 }, { label: "3个月", months: 3 }, { label: "6个月", months: 6 }, { label: "1年", months: 12 }];
-const percent = (n: number | null) => n == null ? "—" : `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
+/** 线条配色沿用全局变量语义（前景/红/警告/绿），图例标明每条线是哪只基金。 */
+const LINE_COLORS = ["var(--foreground)", "#ff453a", "#ff9f0a", "#30d158"];
 
-async function request(path: string, signal: AbortSignal): Promise<unknown> {
-  const base = process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") ?? "";
-  const response = await fetch(`${base}${path}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]) });
-  if (!response.ok) throw new Error(`接口暂时不可用（${response.status}），请稍后重试。`);
-  return response.json();
-}
+const toneClass = (value: number | null | undefined) =>
+  metricTone(value) === "up"
+    ? "text-positive"
+    : metricTone(value) === "down"
+      ? "text-negative"
+      : "text-foreground";
 
-export default function WorkbenchPage() {
-  const [mode, setMode] = useState<"demo" | "api">("demo");
-  const [funds, setFunds] = useState(initialFunds);
-  const [selected, setSelected] = useState(initialFunds[0]);
+function WorkbenchInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  // URL 参数是选择状态的唯一事实源（?funds=110022,161725&range=3Y）：
+  // 地址栏、分享链接、实际比较永远一致；无参数时用默认两只 + 3Y。
+  const { codes, range } = useMemo(
+    () => parseWorkbenchParams(searchParams.toString()),
+    [searchParams]
+  );
+  const [pickedNames, setPickedNames] = useState<Record<string, string>>({});
   const [query, setQuery] = useState("");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [months, setMonths] = useState(12);
-  const [view, setView] = useState<"change" | "drawdown">("change");
-  const [expanded, setExpanded] = useState(false);
-  const [starred, setStarred] = useState<string[]>([]);
-  const [onlyStarred, setOnlyStarred] = useState(false);
-  const history = useQuery({
-    queryKey: ["workbench-history", mode, selected.code],
-    queryFn: async ({ signal }) => mode === "demo"
-      ? demoPoints(Math.max(0, initialFunds.findIndex((f) => f.code === selected.code)))
-      : normalizePoints(await request(`/api/market/kline?code=${encodeURIComponent(selected.code)}&period=${encodeURIComponent("日K")}&range=1Y`, signal)),
-    staleTime: 5 * 60 * 1000, retry: false,
-  });
-  const search = useQuery({
-    queryKey: ["workbench-search", searchTerm],
-    queryFn: async ({ signal }) => {
-      const value = await request(`/api/funds?q=${encodeURIComponent(searchTerm)}&limit=12`, signal);
-      if (!Array.isArray(value)) throw new Error("搜索结果格式异常。");
-      return value.filter((f): f is Fund => f && typeof f.code === "string" && typeof f.name === "string" && typeof f.type === "string");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [copied, setCopied] = useState<"idle" | "done" | "failed">("idle");
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (debounceTimer.current) clearTimeout(debounceTimer.current);
     },
-    enabled: mode === "api" && !!searchTerm, retry: false,
-  });
-  const stats = useMemo(() => analyze(history.data ?? [], months), [history.data, months]);
-  const latest = stats.rows.at(-1);
-  const searchActive = mode === "api" && !!searchTerm && query.trim() === searchTerm;
-  const candidates = searchActive ? search.data ?? [] : mode === "demo" ? initialFunds : funds;
-  const visibleFunds = candidates.filter((f) => (!onlyStarred || starred.includes(f.code)) && (searchActive || `${f.name}${f.code}`.toLowerCase().includes(query.trim().toLowerCase())));
-  const toggleStar = () => setStarred((old) => old.includes(selected.code) ? old.filter((code) => code !== selected.code) : [...old, selected.code]);
-  const choose = (fund: Fund) => {
-    setSelected(fund);
-    setFunds((old) => old.some((f) => f.code === fund.code) ? old : [...old, fund]);
+    []
+  );
+
+  const applySelection = (nextCodes: string[], nextRange: ComparisonRange) => {
+    setCopied("idle");
+    router.replace(`/workbench${buildWorkbenchSearch(nextCodes, nextRange)}`, {
+      scroll: false,
+    });
   };
-  const switchMode = (next: "demo" | "api") => {
-    setMode(next); setSelected(initialFunds[0]); setQuery(""); setSearchTerm("");
+
+  const comparison = useQuery({
+    queryKey: ["workbench-comparison", codes, range],
+    queryFn: () => getComparison(codes, range),
+    enabled: codes.length >= MIN_FUNDS,
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  });
+  const result = comparison.data;
+
+  // 名称来源：搜索挑选时记下的 + 接口返回的（URL 直达时靠后者回填）。
+  const names = useMemo(() => {
+    const merged = { ...pickedNames };
+    for (const fund of result?.funds ?? []) {
+      if (fund.name) merged[fund.code] = fund.name;
+    }
+    return merged;
+  }, [pickedNames, result]);
+
+  // 搜索添加：复用现有基金搜索接口，失败报错不装无匹配。
+  const searchQuery = useQuery({
+    queryKey: ["workbench-search", debouncedQuery],
+    queryFn: () => searchFunds(debouncedQuery),
+    enabled: debouncedQuery.length > 0,
+    retry: false,
+  });
+  const searchActive = debouncedQuery.length > 0 && debouncedQuery === query.trim();
+  const suggestions = searchActive ? (searchQuery.data ?? []).slice(0, 8) : [];
+  const searching = searchActive && searchQuery.isFetching;
+  const searchError =
+    searchActive && searchQuery.isError
+      ? apiErrorMessage(searchQuery.error, "基金搜索暂时不可用，请稍后重试")
+      : null;
+
+  const onQueryChange = (value: string) => {
+    setQuery(value);
+    if (debounceTimer.current) clearTimeout(debounceTimer.current);
+    debounceTimer.current = setTimeout(() => setDebouncedQuery(value.trim()), 250);
+  };
+
+  const full = codes.length >= MAX_FUNDS;
+  const addFund = (rawCode: string, name?: string) => {
+    const code = normalizeCode(rawCode);
+    if (!code || full || codes.includes(code)) return;
+    if (name) setPickedNames((prev) => ({ ...prev, [code]: name }));
+    if (debounceTimer.current) clearTimeout(debounceTimer.current);
+    setQuery("");
+    setDebouncedQuery("");
+    applySelection([...codes, code], range);
+  };
+  const removeFund = (code: string) =>
+    applySelection(
+      codes.filter((c) => c !== code),
+      range
+    );
+  const changeRange = (next: ComparisonRange) => applySelection(codes, next);
+
+  const fundLabel = (code: string) =>
+    names[code] ? `${names[code]}（${code}）` : code;
+  const colorOf = (code: string) =>
+    LINE_COLORS[Math.max(0, codes.indexOf(code)) % LINE_COLORS.length];
+
+  const chartRows = useMemo(
+    () => (result && result.status === "ok" ? buildChartRows(result) : []),
+    [result]
+  );
+  const limiting = useMemo(
+    () => (result ? limitingFundNotes(result) : new Map<string, string[]>()),
+    [result]
+  );
+  const unavailableFunds = result?.funds.filter((f) => f.status === "unavailable") ?? [];
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(
+        `${window.location.origin}/workbench${buildWorkbenchSearch(codes, range)}`
+      );
+      setCopied("done");
+    } catch {
+      setCopied("failed");
+    }
+  };
+
+  const metricCell = (
+    fund: ComparisonFund,
+    pick: (m: NonNullable<ComparisonFund["metrics"]>) => number | null,
+    unavailableText = "不可用"
+  ) => {
+    if (fund.status === "unavailable") {
+      return <span className="text-muted-foreground">不可用</span>;
+    }
+    if (!fund.metrics) {
+      return <span className="text-muted-foreground">未计算（不可比）</span>;
+    }
+    const value = pick(fund.metrics);
+    if (value == null) {
+      return <span className="text-muted-foreground">{unavailableText}</span>;
+    }
+    return <span className={toneClass(value)}>{formatMetricPercent(value)}</span>;
   };
 
   return (
-    <div className={styles.workbench}>
-      <header className={styles.header}>
-        <div className={styles.heading}><div className={styles.logo}><ChartNoAxesCombined size={22} /></div><div><h1>分析工作台 <span className={styles.badge}>体验版</span></h1><p>把走势、收益和风险放在一起看</p></div></div>
-        <Link className={styles.back} href="/"><ArrowLeft size={15} /> 返回首页</Link>
+    <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
+      <header className="mb-5">
+        <h1 className="text-2xl font-semibold tracking-tight">研究工作台</h1>
+        <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+          选 2–4 只基金，在它们真实观测日的共同区间上同口径比较：归一化走势、收益与风险指标、回撤事件。
+          全部为接口真实数据，无演示数据；指标只描述已发生的历史，不构成买卖建议。
+        </p>
       </header>
-      <div className={styles.notice} role="status">
-        <span><span className={styles.dot} />{mode === "demo" ? "演示体验 · 所有曲线和数字均为示例，不代表实际表现" : "接口数据 · 按返回的历史价格／净值计算，不代表实时行情"}</span>
-        <div className={styles.segment}><button aria-pressed={mode === "demo"} onClick={() => switchMode("demo")}>演示体验</button><button aria-pressed={mode === "api"} onClick={() => switchMode("api")}>接口数据</button></div>
-      </div>
-      <div className={`${styles.workspace} ${expanded ? styles.expanded : ""}`}>
-        <aside className={styles.listPanel}>
-          <div className={styles.panelTitle}><h2>关注列表</h2><span>{visibleFunds.length} 只</span></div>
-          <form className={styles.search} onSubmit={(e) => { e.preventDefault(); setSearchTerm(query.trim()); }}>
-            <input aria-label="搜索基金名称或代码" placeholder="搜索名称 / 代码" value={query} onChange={(e) => { setQuery(e.target.value); setSearchTerm(""); }} />
-            <button aria-label="搜索基金" type="submit"><Search size={16} /></button>
-          </form>
-          <div className={styles.listTabs}><button aria-pressed={!onlyStarred} onClick={() => setOnlyStarred(false)}>全部</button><button aria-pressed={onlyStarred} onClick={() => setOnlyStarred(true)}>已标星</button></div>
-          {mode === "api" && <p className={styles.hint}>输入名称或代码后，按回车搜索。</p>}
-          {searchActive && search.isFetching && <p className={styles.hint} role="status">正在搜索…</p>}
-          {searchActive && search.isError && <p className={styles.error} role="alert">搜索失败，请按搜索按钮重试。<button onClick={() => void search.refetch()}>重试</button></p>}
-          <div className={styles.fundList}>{visibleFunds.map((fund) => <button className={styles.fund} key={fund.code} aria-pressed={selected.code === fund.code} onClick={() => choose(fund)}><span className={styles.fundIcon}>{fund.type === "ETF" ? "E" : "F"}</span><span><strong>{fund.name}</strong><small>{fund.code} · {fund.type}</small></span>{starred.includes(fund.code) && <Star size={12} fill="currentColor" />}</button>)}</div>
-          {!visibleFunds.length && !search.isFetching && <p className={styles.hint}>{onlyStarred ? "还没有匹配的标星基金。点击基金标题旁的星号即可添加。" : "没有匹配的基金。试试其他名称或代码。"}</p>}
-          <div className={styles.listFooter}><CircleHelp size={15} /><p>{mode === "demo" ? "先用 4 只示例基金体验布局。标星仅在本次页面停留期间保留。" : "搜索结果沿用现有数据源，名称可能来自缓存；标星仅本次有效。"}</p></div>
-        </aside>
-        <section className={styles.chartPanel} aria-label="基金走势分析">
-          <div className={styles.fundHeader}><div><div className={styles.eyebrow}>{selected.code} / {selected.type} {mode === "demo" && " / 示例"}</div><h2>{selected.name}<button aria-label={starred.includes(selected.code) ? "取消标星" : "标星基金"} aria-pressed={starred.includes(selected.code)} onClick={toggleStar}><Star size={19} fill={starred.includes(selected.code) ? "currentColor" : "none"} /></button></h2></div><button className={styles.iconButton} aria-label={expanded ? "收起图表" : "展开图表"} onClick={() => setExpanded(!expanded)}>{expanded ? <Minimize2 size={18} /> : <Maximize2 size={18} />}</button></div>
-          <div className={styles.quote}><strong>{latest ? latest.close.toFixed(4) : "—"}</strong><span>价格 / 净值</span><b className={(stats.change ?? 0) >= 0 ? styles.up : styles.down}>{percent(stats.change)}<small>所选区间涨跌</small></b></div>
-          <div className={styles.toolbar}><div className={styles.segment}><button aria-pressed={view === "change"} onClick={() => setView("change")}>区间走势</button><button aria-pressed={view === "drawdown"} onClick={() => setView("drawdown")}>回撤走势</button></div><div className={styles.ranges}>{ranges.map((range) => <button key={range.months} aria-pressed={months === range.months} onClick={() => setMonths(range.months)}>{range.label}</button>)}</div></div>
-          <div className={styles.chart}>
-            {history.isPending ? <div className={styles.empty} role="status">正在读取历史数据…</div> : history.isError ? <div className={styles.empty} role="alert"><strong>暂时无法加载走势</strong><p>请检查后端服务或稍后重试。这里不会自动替换成演示数据。</p><button onClick={() => void history.refetch()}><RefreshCw size={14} /> 重新加载</button></div> : stats.rows.length < 2 ? <div className={styles.empty}>当前区间数据不足，试试更长的时间范围。</div> : <ResponsiveContainer width="100%" height="100%"><AreaChart data={stats.rows} margin={{ top: 24, right: 12, left: 0, bottom: 8 }}><defs><linearGradient id="workbench-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={view === "change" ? "#5a9dff" : "#35c6a2"} stopOpacity={0.26} /><stop offset="100%" stopColor="#5a9dff" stopOpacity={0.01} /></linearGradient></defs><CartesianGrid stroke="#263143" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="date" tickFormatter={(date: string) => date.slice(2)} minTickGap={50} stroke="#8998b0" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} /><YAxis orientation="right" tickFormatter={(n: number) => `${n.toFixed(0)}%`} stroke="#8998b0" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} width={52} domain={["auto", "auto"]} /><Tooltip contentStyle={{ background: "#172133", border: "1px solid #34445e", borderRadius: 8, color: "#eef3fa" }} labelStyle={{ color: "#a9b8ce" }} formatter={(value) => [`${Number(value).toFixed(2)}%`, view === "change" ? "区间涨跌" : "距区间内前高"]} /><ReferenceLine y={0} stroke="#42516b" /><Area type="linear" dataKey={view} stroke={view === "change" ? "#6da8ff" : "#35c6a2"} strokeWidth={2} fill="url(#workbench-fill)" isAnimationActive={false} /></AreaChart></ResponsiveContainer>}
+
+      {/* 选基金 + 区间 */}
+      <section
+        aria-label="选择基金与区间"
+        className="mb-5 rounded-2xl border border-border bg-background p-4 sm:p-5"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {codes.map((code) => (
+            <span
+              key={code}
+              className="inline-flex items-center gap-2 rounded-full border border-border bg-muted/50 py-1 pl-3 pr-1.5 text-sm"
+            >
+              <span
+                aria-hidden
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: colorOf(code) }}
+              />
+              {fundLabel(code)}
+              <button
+                type="button"
+                aria-label={`移除 ${fundLabel(code)}`}
+                onClick={() => removeFund(code)}
+                className="rounded-full p-1 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </span>
+          ))}
+          <span className="text-xs text-muted-foreground">
+            已选 {codes.length} / {MAX_FUNDS} 只（至少 {MIN_FUNDS} 只才能比较）
+          </span>
+        </div>
+
+        <div className="relative mt-4 max-w-md">
+          <div className="flex items-center gap-2 rounded-xl border border-border px-3">
+            <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <input
+              aria-label="搜索基金名称或代码添加"
+              placeholder={full ? "已选满 4 只，移除后可再添加" : "搜索名称 / 代码添加基金"}
+              value={query}
+              disabled={full}
+              onChange={(e) => onQueryChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter") return;
+                const code = normalizeCode(query);
+                if (code) addFund(code);
+              }}
+              className="w-full bg-transparent py-2.5 text-sm outline-none placeholder:text-muted-foreground disabled:opacity-50"
+            />
           </div>
-          <div className={styles.chartCaption}><span>{stats.rows.length ? `${stats.rows[0].date} — ${latest!.date}` : "等待数据"} · {stats.rows.length} 个数据点</span><button disabled={history.isFetching} onClick={() => void history.refetch()}><RefreshCw size={13} />{history.isFetching ? "加载中" : "刷新"}</button></div>
-          <div className={styles.explainer}><CircleHelp size={16} /><p>{view === "change" ? "把所选区间的第一天设为 0%，看价格或净值之后涨跌了多少。该变化不等同于包含分红的总收益。" : "回撤就是从此前的高点跌下来了多少。这里从所选区间开始计算，更换时间范围，结果也会变化。"}</p></div>
-        </section>
-        <aside className={styles.summary}>
-          <div className={styles.panelTitle}><h2>一眼看懂</h2><span>同一区间</span></div>
-          <div className={styles.metric}><span>这段时间涨跌多少</span><strong className={(stats.change ?? 0) >= 0 ? styles.up : styles.down}>{percent(stats.change)}</strong><p>从区间第一天到最后一天</p></div>
-          <div className={styles.metric}><span>中途最多跌了多少</span><strong className={styles.down}>{percent(stats.drawdown)}</strong><p>所选区间内最大回撤</p></div>
-          <div className={styles.reading}><h3>怎么看这两个数字？</h3><p>涨跌告诉你起点到终点的变化；回撤告诉你，这一路上经历了多大的下跌。</p><p>把两者放在一起看，更容易理解持有过程。</p></div>
-          <Link className={styles.detailLink} href={`/fund/${encodeURIComponent(selected.code)}`}>打开现有基金详情 <ArrowUpRight size={16} /></Link>
-          <p className={styles.hint}>详情页沿用原有数据设置，与本页演示模式独立。</p>
-        </aside>
-      </div>
-      <footer className={styles.footer}><span>分析工作台 / 独立体验入口</span><span>{mode === "demo" ? "示例数据仅用于体验界面" : "数据截止日期见图表 · 红涨绿跌"}</span></footer>
+          {searching && (
+            <p role="status" className="mt-2 text-xs text-muted-foreground">
+              正在搜索…
+            </p>
+          )}
+          {searchError && (
+            <p role="alert" className="mt-2 text-xs text-positive">
+              搜索失败：{searchError}
+            </p>
+          )}
+          {suggestions.length > 0 && (
+            <ul className="absolute z-20 mt-2 w-full rounded-2xl border border-border bg-background p-2 shadow-lg">
+              {suggestions.map((s) => {
+                const selected = codes.includes(s.code);
+                return (
+                  <li key={s.code}>
+                    <button
+                      type="button"
+                      disabled={selected || full}
+                      onClick={() => addFund(s.code, s.name)}
+                      className="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm hover:bg-muted disabled:opacity-50"
+                    >
+                      <span className="font-medium">{s.name}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {s.code}
+                        {selected ? " · 已选" : ""}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {searchActive && !searching && !searchError && searchQuery.data?.length === 0 && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              没有匹配的基金。若已知代码，可直接输入代码后按回车添加。
+            </p>
+          )}
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap gap-1" role="group" aria-label="比较区间">
+            {RANGE_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={range === option.value}
+                onClick={() => changeRange(option.value)}
+                className={`rounded-lg px-3 py-1.5 text-sm transition-colors ${
+                  range === option.value
+                    ? "bg-foreground font-medium text-background"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                }`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => void copyLink()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            {copied === "done"
+              ? "链接已复制"
+              : copied === "failed"
+                ? "复制失败，请手动复制地址栏"
+                : "复制分享链接"}
+          </button>
+          <span className="text-xs text-muted-foreground">
+            链接只含基金代码与区间，不含个人数据。
+          </span>
+        </div>
+      </section>
+
+      {codes.length < MIN_FUNDS && (
+        <div className="rounded-2xl border border-dashed border-border bg-muted/40 p-8 text-center">
+          <p className="text-sm font-medium">还差 {MIN_FUNDS - codes.length} 只基金</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            比较至少需要 {MIN_FUNDS} 只基金的共同观测区间，请在上方搜索添加。
+          </p>
+        </div>
+      )}
+
+      {codes.length >= MIN_FUNDS && comparison.isFetching && result && !comparison.isError && (
+        <p role="status" className="mb-3 text-xs text-muted-foreground">
+          正在更新数据，下方为上一次结果…
+        </p>
+      )}
+
+      {codes.length >= MIN_FUNDS && comparison.isPending && (
+        <p role="status" className="py-10 text-center text-sm text-muted-foreground">
+          正在读取共同区间数据…
+        </p>
+      )}
+
+      {codes.length >= MIN_FUNDS && comparison.isError && (
+        <div role="alert" className="rounded-2xl border border-border bg-muted/40 p-8 text-center">
+          <p className="text-sm font-medium">比较数据暂时不可用</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {apiErrorMessage(comparison.error, "接口暂时不可用，请稍后重试。")}
+            这里不会用演示数据顶替。
+          </p>
+          <button
+            type="button"
+            onClick={() => void comparison.refetch()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-muted"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> 重试
+          </button>
+        </div>
+      )}
+
+      {result && !comparison.isError && codes.length >= MIN_FUNDS && (
+        <>
+          {result.status === "not_comparable" && (
+            <div role="alert" className="mb-5 rounded-2xl border border-warning/50 bg-muted/40 p-4 sm:p-5">
+              <p className="text-sm font-medium">当前选择不可比</p>
+              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                {result.reason ?? "共同观测不足，无法在同一口径下比较。"}
+                下方仍展示各基金的真实覆盖情况，不补零、不制造指标。
+              </p>
+              <button
+                type="button"
+                onClick={() => void comparison.refetch()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm hover:bg-muted"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 重新读取
+              </button>
+            </div>
+          )}
+
+          {unavailableFunds.length > 0 && (
+            <div className="mb-5 rounded-2xl border border-border bg-muted/40 p-4 sm:p-5">
+              <p className="text-sm font-medium">有基金不可用</p>
+              <ul className="mt-1 space-y-1 text-sm text-muted-foreground">
+                {unavailableFunds.map((fund) => (
+                  <li key={fund.code}>
+                    {fundLabel(fund.code)}：{fund.unavailable_reason ?? "原因未登记"}
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                onClick={() => void comparison.refetch()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-sm hover:bg-muted"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 重试读取
+              </button>
+            </div>
+          )}
+
+          {/* 共同有效区间（常驻） */}
+          <section
+            aria-label="共同有效区间"
+            className="mb-5 rounded-2xl border border-border bg-background p-4 sm:p-5"
+          >
+            <h2 className="text-base font-semibold tracking-tight">共同有效区间</h2>
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-sm lg:grid-cols-4">
+              <div>
+                <dt className="text-xs text-muted-foreground">
+                  请求区间（{rangeLabel(result.requested_range)}）
+                </dt>
+                <dd className="mt-1 font-medium tabular-nums">{requestedIntervalLabel(result)}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">共同区间（真实观测交集）</dt>
+                <dd className="mt-1 font-medium tabular-nums">{commonIntervalLabel(result)}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">共同观测数</dt>
+                <dd className="mt-1 font-medium tabular-nums">
+                  {result.common_observations} 个
+                  <span className="ml-1 text-xs font-normal text-muted-foreground">
+                    （至少需要 {result.min_common_observations} 个）
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">数据生成时间</dt>
+                <dd className="mt-1 font-medium tabular-nums">
+                  {formatGeneratedAt(result.generated_at)}
+                </dd>
+              </div>
+            </dl>
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-[640px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-border text-xs text-muted-foreground">
+                    <th className="py-2 pr-3 font-medium">基金</th>
+                    <th className="py-2 pr-3 font-medium">状态</th>
+                    <th className="py-2 pr-3 font-medium">数据覆盖</th>
+                    <th className="py-2 pr-3 font-medium">净值状态</th>
+                    <th className="py-2 pr-3 font-medium">区间内观测</th>
+                    <th className="py-2 pr-3 font-medium">交集剔除</th>
+                    <th className="py-2 font-medium">说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.funds.map((fund) => (
+                    <tr key={fund.code} className="border-b border-border/60 align-top">
+                      <td className="py-2.5 pr-3 font-medium">{fundLabel(fund.code)}</td>
+                      <td className="py-2.5 pr-3">{fundStatusLabel(fund)}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">
+                        {fund.data_start && fund.data_end
+                          ? `${fund.data_start} — ${fund.data_end}`
+                          : "未登记"}
+                      </td>
+                      <td className="py-2.5 pr-3">{navStatusLabel(fund.nav_status)}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{fund.observations_in_range}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{fund.dropped_by_intersection}</td>
+                      <td className="py-2.5 text-muted-foreground">
+                        {fund.status === "unavailable"
+                          ? fund.unavailable_reason ?? "原因未登记"
+                          : (limiting.get(fund.code) ?? []).join("；") || "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+              共同区间取各可用基金在请求范围内真实观测日期的交集；某只基金历史较短或数据终点较早时，
+              共同区间会被它截短，上表已标明。交集剔除是该基金在区间内有观测、但不在共同日期上的天数。
+            </p>
+          </section>
+
+          {/* 归一化曲线 */}
+          {result.status === "ok" && chartRows.length > 1 && (
+            <section
+              aria-label="归一化走势"
+              className="mb-5 rounded-2xl border border-border bg-background p-4 sm:p-5"
+            >
+              <h2 className="text-base font-semibold tracking-tight">归一化走势（起点 = 100）</h2>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                分红再投资总收益指数在共同区间起点统一设为 100，只展示相对走势；红涨绿跌不适用于线条本身，
+                每条线对应哪只基金看图例。
+              </p>
+              <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                {result.funds
+                  .filter((f) => f.series.length > 0)
+                  .map((fund) => (
+                    <li key={fund.code} className="inline-flex items-center gap-1.5">
+                      <span
+                        aria-hidden
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: colorOf(fund.code) }}
+                      />
+                      {fundLabel(fund.code)}
+                    </li>
+                  ))}
+              </ul>
+              <div className="mt-3 h-[360px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={chartRows} margin={{ top: 8, right: 8, bottom: 0, left: -8 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                    <XAxis
+                      dataKey="date"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                      dy={8}
+                      minTickGap={40}
+                    />
+                    <YAxis
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
+                      domain={["auto", "auto"]}
+                      tickFormatter={(v: number) => String(Number(v.toFixed(2)))}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        background: "var(--background)",
+                        border: "1px solid var(--border)",
+                        borderRadius: "12px",
+                      }}
+                      formatter={(value, name) => [
+                        Number(value).toFixed(2),
+                        fundLabel(String(name)),
+                      ]}
+                    />
+                    <ReferenceLine y={100} stroke="var(--border)" />
+                    {result.funds
+                      .filter((f) => f.series.length > 0)
+                      .map((fund) => (
+                        <Line
+                          key={fund.code}
+                          type="linear"
+                          dataKey={fund.code}
+                          name={fund.code}
+                          stroke={colorOf(fund.code)}
+                          strokeWidth={2}
+                          dot={false}
+                          connectNulls={false}
+                        />
+                      ))}
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+          )}
+
+          {/* 同口径指标表 */}
+          <section
+            aria-label="同口径指标"
+            className="mb-5 rounded-2xl border border-border bg-background p-4 sm:p-5"
+          >
+            <h2 className="text-base font-semibold tracking-tight">同口径指标（共同区间）</h2>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[560px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-border text-xs text-muted-foreground">
+                    <th className="py-2 pr-3 font-medium">指标</th>
+                    {result.funds.map((fund) => (
+                      <th key={fund.code} className="py-2 pr-3 font-medium">
+                        {fundLabel(fund.code)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="tabular-nums">
+                  <tr className="border-b border-border/60">
+                    <td className="py-2.5 pr-3">区间总收益（分红再投资）</td>
+                    {result.funds.map((fund) => (
+                      <td key={fund.code} className="py-2.5 pr-3">
+                        {metricCell(fund, (m) => m.total_return)}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="border-b border-border/60">
+                    <td className="py-2.5 pr-3">年化收益</td>
+                    {result.funds.map((fund) => (
+                      <td key={fund.code} className="py-2.5 pr-3">
+                        {metricCell(fund, (m) => m.annualized_return)}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="border-b border-border/60">
+                    <td className="py-2.5 pr-3">年化波动率</td>
+                    {result.funds.map((fund) => (
+                      <td key={fund.code} className="py-2.5 pr-3">
+                        {metricCell(
+                          fund,
+                          (m) => m.annualized_volatility,
+                          fund.metrics
+                            ? `不可用（单日样本 ${fund.metrics.volatility_sample_count} 个，不足 2 个）`
+                            : "不可用"
+                        )}
+                        {fund.metrics?.annualized_volatility != null && (
+                          <span className="ml-1 text-xs text-muted-foreground">
+                            （样本 {fund.metrics.volatility_sample_count}）
+                          </span>
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-3">最大回撤</td>
+                    {result.funds.map((fund) => (
+                      <td key={fund.code} className="py-2.5 pr-3">
+                        {metricCell(fund, (m) => m.max_drawdown)}
+                      </td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+              所有指标只在共同区间按同一口径计算；缺失或不可用如实标注，不补零、不按指标排名。
+              波动率剔除跨缺口的多日收益，样本数见括号。
+            </p>
+          </section>
+
+          {/* 回撤解剖 */}
+          <section
+            aria-label="回撤事件"
+            className="mb-5 rounded-2xl border border-border bg-background p-4 sm:p-5"
+          >
+            <h2 className="text-base font-semibold tracking-tight">
+              回撤解剖（共同区间内最深至多 3 次）
+            </h2>
+            <div className="mt-4 space-y-6">
+              {result.funds.map((fund) => (
+                <div key={fund.code}>
+                  <h3 className="text-sm font-medium">{fundLabel(fund.code)}</h3>
+                  {fund.status === "unavailable" ? (
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      不可用，未计算回撤事件。{fund.unavailable_reason ?? ""}
+                    </p>
+                  ) : result.status === "not_comparable" ? (
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      不可比，未计算回撤事件。
+                    </p>
+                  ) : fund.drawdown_episodes.length === 0 ? (
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      共同区间内未记录到回撤事件（曲线未跌破此前高点）。
+                    </p>
+                  ) : (
+                    <div className="mt-2 overflow-x-auto">
+                      <table className="w-full min-w-[640px] text-left text-sm">
+                        <thead>
+                          <tr className="border-b border-border text-xs text-muted-foreground">
+                            <th className="py-2 pr-3 font-medium">峰值日</th>
+                            <th className="py-2 pr-3 font-medium">谷底日</th>
+                            <th className="py-2 pr-3 font-medium">修复日</th>
+                            <th className="py-2 pr-3 font-medium">最大回撤</th>
+                            <th className="py-2 pr-3 font-medium">下跌天数</th>
+                            <th className="py-2 pr-3 font-medium">修复天数</th>
+                            <th className="py-2 font-medium">水下天数</th>
+                          </tr>
+                        </thead>
+                        <tbody className="tabular-nums">
+                          {fund.drawdown_episodes.map((episode) => (
+                            <tr
+                              key={`${episode.peak_date}-${episode.trough_date}`}
+                              className="border-b border-border/60 align-top"
+                            >
+                              <td className="py-2.5 pr-3">{episode.peak_date}</td>
+                              <td className="py-2.5 pr-3">{episode.trough_date}</td>
+                              <td className="py-2.5 pr-3">
+                                {episode.recovered && episode.recovery_date ? (
+                                  episode.recovery_date
+                                ) : (
+                                  <span className="text-warning">
+                                    尚未修复
+                                    {episode.note ? (
+                                      <span className="block text-xs text-muted-foreground">
+                                        {episode.note}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 pr-3 text-negative">
+                                {formatMetricPercent(episode.max_drawdown)}
+                              </td>
+                              <td className="py-2.5 pr-3">{episode.decline_days}</td>
+                              <td className="py-2.5 pr-3">
+                                {episode.recovery_days ?? "—（未修复）"}
+                              </td>
+                              <td className="py-2.5">{episode.underwater_days}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+              回撤按自然日计时：下跌天数从峰值到谷底，修复天数从谷底回到前高，水下天数从峰值到修复
+              （未修复时统计至共同区间最后一日，不推导预计恢复日）。
+            </p>
+          </section>
+
+          {/* 口径说明 */}
+          <section
+            aria-label="口径说明"
+            className="rounded-2xl border border-border bg-muted/30 p-4 sm:p-5"
+          >
+            <h2 className="text-sm font-semibold">口径说明</h2>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed text-muted-foreground">
+              {result.definitions.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+            <p className="mt-3 text-xs text-muted-foreground">
+              数据状态见
+              <Link
+                href="/data-status"
+                className="mx-1 underline underline-offset-2 hover:text-foreground"
+              >
+                数据状态页
+              </Link>
+              ；单只基金详情可从基金分析页进入。
+            </p>
+          </section>
+        </>
+      )}
     </div>
+  );
+}
+
+export default function WorkbenchPage() {
+  return (
+    <Suspense
+      fallback={
+        <p role="status" className="py-10 text-center text-sm text-muted-foreground">
+          正在打开研究工作台…
+        </p>
+      }
+    >
+      <WorkbenchInner />
+    </Suspense>
   );
 }

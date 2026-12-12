@@ -1018,6 +1018,83 @@ export async function getPeerComparisonPatient(code: string): Promise<PeerCompar
   return fetchUntilNonEmpty(() => getPeerComparison(code));
 }
 
+// ── 多基金共同区间比较（GET /api/comparison）──
+// 字段与后端 comparison_service 一一对应（snake_case 原样保留，避免转写出错）。
+// metrics 为 null / series 为空表示不可比或该基金不可用，绝不补零、不排名。
+
+export type ComparisonRange = "1M" | "3M" | "6M" | "1Y" | "3Y" | "5Y" | "ALL";
+
+export interface ComparisonMetrics {
+  /** 小数比率，如 0.12 = +12%。 */
+  total_return: number;
+  annualized_return: number | null;
+  /** 单日样本不足时为 null，不得显示成 0。 */
+  annualized_volatility: number | null;
+  volatility_sample_count: number;
+  max_drawdown: number;
+}
+
+export interface DrawdownEpisode {
+  peak_date: string;
+  trough_date: string;
+  /** 未修复时为 null，note 明说截至何时未恢复。 */
+  recovery_date: string | null;
+  /** 负数小数，如 -0.182。 */
+  max_drawdown: number;
+  decline_days: number;
+  recovery_days: number | null;
+  underwater_days: number;
+  recovered: boolean;
+  note: string | null;
+}
+
+export interface ComparisonFund {
+  code: string;
+  name: string | null;
+  status: "available" | "unavailable";
+  unavailable_reason: string | null;
+  nav_status: string | null;
+  data_start: string | null;
+  data_end: string | null;
+  observations_total: number;
+  observations_in_range: number;
+  observations_common: number;
+  dropped_by_intersection: number;
+  duplicates_removed: number;
+  invalid_rows_removed: number;
+  metrics: ComparisonMetrics | null;
+  drawdown_episodes: DrawdownEpisode[];
+  /** 共同区间交集对齐、起点 100 的归一化曲线。 */
+  series: { date: string; value: number }[];
+}
+
+export interface ComparisonResult {
+  status: "ok" | "not_comparable";
+  reason: string | null;
+  requested_range: ComparisonRange;
+  requested_start_date: string | null;
+  requested_end_date: string;
+  common_start_date: string | null;
+  common_end_date: string | null;
+  common_observations: number;
+  min_common_observations: number;
+  funds: ComparisonFund[];
+  definitions: string[];
+  generated_at: string;
+}
+
+export async function getComparison(
+  codes: string[],
+  range: ComparisonRange
+): Promise<ComparisonResult> {
+  const params = new URLSearchParams({ codes: codes.join(","), range });
+  return fetchJson<ComparisonResult>(
+    `/api/comparison?${params.toString()}`,
+    undefined,
+    DETAIL_TIMEOUT_MS
+  );
+}
+
 // ── 真实持仓 API ──
 
 export async function getRealPortfolio(): Promise<RealPortfolioSummary> {
