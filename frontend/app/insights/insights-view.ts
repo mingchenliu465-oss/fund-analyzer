@@ -4,7 +4,7 @@ import { formatCurrency } from "@/services/fund";
  * 组合洞察页的展示判定（纯函数，可单测）。
  *
  * 后端契约（portfolio_service.insights）：
- * - data_status: ready | partial | empty | unavailable
+ * - data_status: ready | partial | empty | unavailable | sold_only（纯已卖：有历史交易、当前无持有仓位，不是空组合）
  * - 全部持仓净值不可用时 headline.today_return / today_return_pct 为 null
  *   （不是 0），contributions 为空，concentration_level 为「不可用」，
  *   concentration_ratio / hhi / max_holding.weight_pct 仍是占位 0。

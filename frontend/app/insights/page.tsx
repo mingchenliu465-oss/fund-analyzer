@@ -180,7 +180,7 @@ export default function PortfolioInsightsPage() {
                 <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">集中度</div><div className={`mt-1 text-xl font-semibold ${concentrationUnavailable ? "text-muted-foreground" : ""}`}>{concentrationUnavailable ? "不可用" : risk.concentration_level}</div><div className="mt-1 text-xs text-muted-foreground">{concentrationUnavailable ? "净值不可用，未计算 HHI" : `HHI ${risk.hhi.toFixed(0)}`}</div></div>
                 <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">最大持仓</div><div className="mt-1 truncate text-sm font-semibold">{concentrationUnavailable ? <span className="text-muted-foreground">不可用</span> : (risk.max_holding.fund_name ?? "—")}</div><div className="mt-1 text-xs text-muted-foreground">{concentrationUnavailable ? "净值不可用，未计算占比" : `占比 ${risk.max_holding.weight_pct.toFixed(1)}%`}</div></div>
               </div>
-              {risk.allocation.length === 0 && <p className="text-sm text-muted-foreground">资产配置暂不可用（持仓净值未取得）。</p>}
+              {risk.allocation.length === 0 && <p className="text-sm text-muted-foreground">{risk.concentration_level === "无持仓" ? "当前无持有仓位，无资产配置。" : "资产配置暂不可用（持仓净值未取得）。"}</p>}
               <div className="space-y-2.5">
                 {risk.allocation.map((item) => <div key={item.category}><div className="mb-1 flex justify-between text-xs"><span>{item.category}</span><span className="tabular-nums">{item.weight_pct.toFixed(1)}%</span></div><div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, item.weight_pct)}%` }} /></div></div>)}
               </div>

@@ -210,3 +210,56 @@ def test_history_marks_large_change_after_enough_snapshots():
     assert result["data_sufficiency"] == "ready"
     assert result["anomaly_detected"] is True
     assert result["anomaly_date"] == "2026-09-06"
+
+
+def test_insights_sold_only_portfolio_copy(monkeypatch):
+    """纯已卖组合不是空组合：不得误报"还没有组合数据，去录入"。"""
+    result = _insights_with_attribution(
+        monkeypatch,
+        {
+            "today_return": 0.0,
+            "today_return_pct": 0.0,
+            "contributions": [],
+            "summary": {"status": "empty", "unavailable_count": 0,
+                        "excluded_count": 1, "sold_only": True},
+        },
+    )
+    assert result["data_status"] == "sold_only"
+    assert "无持有仓位" in result["headline"]["sentence"]
+    assert "暂无持仓" not in result["headline"]["sentence"]
+    assert result["risk"]["concentration_level"] == "无持仓"
+    assert any("不计算资产配置" in note for note in result["risk"]["notes"])
+    assert not any("季报" in note for note in result["risk"]["notes"])
+
+
+def test_insights_sold_only_realized_return(monkeypatch):
+    result = _insights_with_attribution(
+        monkeypatch,
+        {
+            "today_return": 35.0,
+            "today_return_pct": 3.5,
+            "contributions": [
+                {"fund_code": "A", "fund_name": "基金 A", "fund_type": "股票型",
+                 "current_value": 0.0, "contribution": 35.0, "nav_stale": False}
+            ],
+            "summary": {"status": "complete", "unavailable_count": 0,
+                        "sold_only": True},
+        },
+    )
+    assert result["data_status"] == "sold_only"
+    assert "已实现收益" in result["headline"]["sentence"]
+    assert "+35.00" in result["headline"]["sentence"]
+
+
+def test_attribution_sold_only_long_ago(monkeypatch):
+    """全部卖出超过 45 天回望窗口，仍标记 sold_only 而非空组合。"""
+    holding = SimpleNamespace(
+        fund_code="A", fund_name="基金 A", fund_type="股票型", shares=100.0,
+        buy_nav=1.0, buy_date="2020-01-01", is_sold=True,
+        sell_date=(date.today() - timedelta(days=90)).isoformat(),
+        sell_amount=110.0,
+    )
+    monkeypatch.setattr(portfolio_service, "list_holdings", lambda include_sold: [holding])
+    summary = portfolio_service.attribution()["summary"]
+    assert summary["status"] == "empty"
+    assert summary["sold_only"] is True

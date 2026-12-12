@@ -1207,6 +1207,7 @@ def attribution() -> dict:
         "unavailable_fund_count": 0,
         "excluded_count": 0,
         "not_yet_valued_count": 0,
+        "sold_only": False,
         "has_stale_nav": False,
         "gainers_count": 0,
         "losers_count": 0,
@@ -1219,7 +1220,9 @@ def attribution() -> dict:
             "today_return": 0.0,
             "today_return_pct": 0.0,
             "yesterday_value": 0.0,
-            "summary": empty_summary,
+            # 全部卖出超过回望窗口也仍是纯已卖组合，不是空组合。
+            "summary": {**empty_summary,
+                        "sold_only": any(getattr(lot, "is_sold", False) for lot in lots)},
             "contributions": [],
             "top_gainer": None,
             "top_loser": None,
@@ -1368,7 +1371,8 @@ def attribution() -> dict:
                 "today_return": 0.0,
                 "today_return_pct": 0.0,
                 "yesterday_value": 0.0,
-                "summary": {**empty_summary, "excluded_count": excluded_count},
+                "summary": {**empty_summary, "excluded_count": excluded_count,
+                            "sold_only": not active_lots and any(getattr(lot, "is_sold", False) for lot in lots)},
                 "contributions": [],
                 "top_gainer": None,
                 "top_loser": None,
@@ -1385,6 +1389,7 @@ def attribution() -> dict:
                 "unavailable_fund_count": len(unavailable_codes),
                 "excluded_count": excluded_count,
                 "has_stale_nav": True,
+                "sold_only": not active_lots and any(getattr(lot, "is_sold", False) for lot in lots),
                 "total_assets": None,
                 "today_return": None,
                 "today_return_pct": None,
@@ -1425,6 +1430,7 @@ def attribution() -> dict:
         "top_gainer_name": gainers[0]["fund_name"] if gainers else None,
         "top_loser_name": losers[-1]["fund_name"] if losers else None,
         "has_stale_nav": unavailable_count > 0,
+        "sold_only": not active_lots and any(getattr(lot, "is_sold", False) for lot in lots),
         "note": empty_summary["note"]
         + ("；不可用持仓未计入" if unavailable_count else "")
         + ("；最新净值日后买入的批次尚未进入净值区间，市值按买入净值计" if not_yet_valued_count else ""),
@@ -2305,7 +2311,12 @@ def insights(period: str = "1M") -> dict:
     attribution_summary = attribution_result.get("summary") or {}
     attribution_status = attribution_summary.get("status", "complete" if contributions else "empty")
     stale_count = attribution_summary.get("unavailable_count", 0)
+    # 纯已卖组合（有历史交易、当前无持有仓位）不是空组合：
+    # 文案与状态须区分，否则会误报"还没有组合数据，去录入"。
+    sold_only = bool(attribution_summary.get("sold_only"))
     data_status = "ready" if attribution_status == "complete" else attribution_status
+    if sold_only and data_status in {"empty", "ready"}:
+        data_status = "sold_only"
     # 当前风险（配置/集中度/重叠）只看仍持有的市值：区间内已卖基金的
     # 贡献行 current_value=0，不得混入当前持仓集合。
     active_values = {
@@ -2320,7 +2331,16 @@ def insights(period: str = "1M") -> dict:
     raw_return_pct = attribution_result.get("today_return_pct", 0.0)
     today_return = float(raw_return) if raw_return is not None else None
     today_return_pct = float(raw_return_pct) if raw_return_pct is not None else None
-    if attribution_status == "empty":
+    if sold_only and attribution_status == "empty":
+        sentence = "当前无持有仓位，历史交易均已卖出；下方为历史区间收益与市场对比。"
+    elif sold_only and today_return:
+        source = top_gainers[0]["fund_name"] if today_return > 0 and top_gainers else (
+            top_draggers[0]["fund_name"] if top_draggers else None)
+        sentence = f"当前无持有仓位；本区间已实现收益 ¥{today_return:+,.2f}" + (
+            f"，主要来自 {source}。" if source else "。")
+    elif sold_only:
+        sentence = "当前无持有仓位，本区间无已实现收益。"
+    elif attribution_status == "empty":
         sentence = "暂无持仓，录入真实交易后即可生成组合洞察。"
     elif attribution_status == "unavailable":
         today_return = today_return_pct = None
@@ -2363,6 +2383,8 @@ def insights(period: str = "1M") -> dict:
     max_weight = max_value / total_value * 100 if total_value else 0.0
     if attribution_status == "unavailable":
         concentration_level = "不可用"
+    elif sold_only:
+        concentration_level = "无持仓"
     elif not weights:
         concentration_level = "暂无"
     elif hhi >= 2500 or max_weight >= 50:
@@ -2373,7 +2395,9 @@ def insights(period: str = "1M") -> dict:
         concentration_level = "低"
     overlap_status, overlap_pairs, overlap_coverage = _build_overlap_pairs(active_values)
     risk_notes = []
-    if attribution_status == "unavailable":
+    if sold_only:
+        risk_notes.append("当前无持有仓位，不计算资产配置、集中度与底层重叠。")
+    elif attribution_status == "unavailable":
         risk_notes.append("持仓净值不可用，无法判断资产配置和集中度。")
     elif attribution_status == "partial":
         risk_notes.append("资产配置和集中度仅覆盖净值可用的持仓。")
@@ -2381,7 +2405,9 @@ def insights(period: str = "1M") -> dict:
             risk_notes.append(f"在净值可用的持仓中，最大持仓占比 {max_weight:.1f}%。")
     elif max_weight >= 40:
         risk_notes.append(f"最大持仓占比 {max_weight:.1f}%，组合对单只基金依赖较高。")
-    if overlap_status == "period_mismatch":
+    if sold_only:
+        pass  # 已在上方说明不计算重叠，不再追加"季报不足"类误导文案
+    elif overlap_status == "period_mismatch":
         risk_notes.append("持仓基金的最新报告期不一致，无法跨期比较底层重叠（未输出任何推测值）。")
     elif overlap_status == "partial":
         risk_notes.append(
