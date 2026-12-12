@@ -33,17 +33,17 @@ export function isConcentrationUnavailable(
 /** 带符号金额；null（未计算）显示「不可用」，不补零、不带负号。 */
 export function signedCurrencyOrUnavailable(value: number | null): string {
   if (value == null || !Number.isFinite(value)) return "不可用";
-  return `${value >= 0 ? "+" : "−"}${formatCurrency(Math.abs(value), 2)}`;
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${formatCurrency(Math.abs(value), 2)}`;
 }
 
 /** 带符号百分比；null 显示「不可用」。 */
 export function signedPercentOrUnavailable(value: number | null): string {
   if (value == null || !Number.isFinite(value)) return "不可用";
-  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}%`;
 }
 
-/** 涨跌色：null 用中性色，不冒充下跌（红/绿）。 */
+/** 涨跌色：null 与真实零值用中性色，持平不冒充上涨。 */
 export function returnToneClass(value: number | null): string {
-  if (value == null || !Number.isFinite(value)) return "text-muted-foreground";
-  return value >= 0 ? "text-positive" : "text-negative";
+  if (value == null || !Number.isFinite(value) || value === 0) return "text-muted-foreground";
+  return value > 0 ? "text-positive" : "text-negative";
 }

@@ -486,6 +486,9 @@ describe("profitToneClass / todayInShanghai / escapeCsvCell", () => {
     expect(escapeCsvCell("=HYPERLINK(\"x\")")).toBe('"\'=HYPERLINK(""x"")"');
     expect(escapeCsvCell("-1.23%")).toBe('"-1.23%"');
     expect(escapeCsvCell("普通基金")).toBe('"普通基金"');
+    // 前导空白/竖线同样能触发表格公式解析，不得绕过。
+    expect(escapeCsvCell(" =2+2")).toBe("\"' =2+2\"");
+    expect(escapeCsvCell("|calc")).toBe("\"'|calc\"");
   });
 
   it("持仓数为 0 但总资产为正时判 incomplete 不判 empty", () => {

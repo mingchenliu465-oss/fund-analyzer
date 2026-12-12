@@ -1353,7 +1353,7 @@ export function todayInShanghai(now: Date = new Date()): string {
 // Excel 会当公式执行，前置单引号使其按文本处理；纯数字/百分比不改）。
 export function escapeCsvCell(value: string): string {
   const dangerous =
-    /^[=+\-@\t\r]/.test(value) && !/^[+-]?[\d.,%]+$/.test(value.trim());
+    /^\s*[=+\-@|%]/.test(value) && !/^[+-]?[\d.,%]+$/.test(value.trim());
   const text = dangerous ? `'${value}` : value;
   return `"${text.replace(/"/g, '""')}"`;
 }

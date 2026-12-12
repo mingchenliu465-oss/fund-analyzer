@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { FundSummary, formatPercent } from "@/services/fund";
 import { Badge } from "./ui/badge";
-import { DataFreshnessBadge } from "./data-freshness";
+import { DataFreshnessBadge, formatSnapshotAt } from "./data-freshness";
 
 interface FundRankingsProps {
   funds: FundSummary[];
@@ -26,7 +26,7 @@ export function FundRankings({ funds }: FundRankingsProps) {
     <div className="overflow-x-auto">
       {snapshotAt ? (
         <p className="px-3 py-2 text-xs text-muted-foreground">
-          上次成功数据 · 生成于 {snapshotAt.slice(0, 16).replace("T", " ")}
+          上次成功数据 · 生成于 {formatSnapshotAt(snapshotAt)}
         </p>
       ) : null}
       {/* 窄屏隐藏代码/类型/风险列，保住收益与数据状态列可见；宽屏恢复全列横滚下限。 */}

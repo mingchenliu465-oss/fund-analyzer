@@ -34,7 +34,7 @@ describe("insights 展示判定", () => {
     expect(returnToneClass(null)).toBe("text-muted-foreground");
     expect(returnToneClass(1)).toBe("text-positive");
     expect(returnToneClass(-1)).toBe("text-negative");
-    expect(returnToneClass(0)).toBe("text-positive");
+    expect(returnToneClass(0)).toBe("text-muted-foreground");
   });
 
   it("集中度不可用时 HHI/占比占位 0 不得展示", () => {
