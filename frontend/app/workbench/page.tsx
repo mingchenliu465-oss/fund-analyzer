@@ -40,6 +40,8 @@ import {
   rangeLabel,
   requestedIntervalLabel,
 } from "./workbench-logic";
+import { WorkbenchNotes } from "./notes";
+import { noteStorageKey } from "./notes-logic";
 
 /** 线条配色沿用全局变量语义（前景/红/警告/绿），图例标明每条线是哪只基金。 */
 const LINE_COLORS = ["var(--foreground)", "#ff453a", "#ff9f0a", "#30d158"];
@@ -720,6 +722,15 @@ function WorkbenchInner() {
             </p>
           </section>
         </>
+      )}
+
+      {codes.length >= MIN_FUNDS && (
+        <WorkbenchNotes
+          key={noteStorageKey(codes, range)}
+          codes={codes}
+          range={range}
+          onApplySelection={applySelection}
+        />
       )}
     </div>
   );
