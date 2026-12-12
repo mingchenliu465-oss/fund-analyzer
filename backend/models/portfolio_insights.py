@@ -71,6 +71,13 @@ class RiskInsight(BaseModel):
 class MarketComparison(BaseModel):
     code: str
     name: str
+    portfolio_start_date: str | None = None
+    portfolio_end_date: str | None = None
+    index_start_date: str | None = None
+    index_end_date: str | None = None
+    return_method: str | None = None
+    net_cash_flow: float | None = None
+    cash_flow_count: int | None = None
     portfolio_return_pct: float | None = None
     index_return_pct: float | None = None
     relative_return_pct: float | None = None
@@ -81,7 +88,7 @@ class MarketComparison(BaseModel):
 class HistoryPoint(BaseModel):
     date: str
     total_value: float
-    profit: float
+    profit: float | None = None
     day_change: float | None = None
     day_change_pct: float | None = None
     is_anomaly: bool = False
@@ -94,7 +101,7 @@ class HistoryInsight(BaseModel):
     anomaly_date: str | None = None
     anomaly_reason: str | None = None
     data_sufficiency: str = "insufficient"
-    note: str = "历史数据基于组合资产快照，未扣除期间现金流。"
+    note: str = "历史趋势及相邻快照的资产变化（day_change）未扣除申购、赎回现金流。"
 
 
 class ReviewFact(BaseModel):

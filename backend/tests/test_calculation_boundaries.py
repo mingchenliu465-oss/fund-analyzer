@@ -174,10 +174,12 @@ def test_history_insight_with_single_snapshot_is_insufficient():
     assert insight["points"][0]["day_change_pct"] is None
 
 
-def test_index_return_with_single_point_is_none():
+def test_index_return_single_trading_day_for_both_ends_is_zero():
     from models.market import KlinePoint
     from services import market_service
 
     point = KlinePoint(date="2026-10-28", open=3000.0, high=3000.0, low=3000.0, close=3000.0)
     with patch.object(market_service, "index_kline", return_value=[point]):
-        assert portfolio_service._fetch_index_return("sh000300", None) is None
+        result = portfolio_service._fetch_index_return("sh000300", "2026-10-28", "2026-10-29")
+        # 两端映射到同一交易日时指数收益为 0，是合法的对齐结果。
+        assert result == {"start_date": "2026-10-28", "end_date": "2026-10-28", "return_pct": 0}

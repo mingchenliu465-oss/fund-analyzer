@@ -1132,8 +1132,22 @@ _INSIGHT_INDEXES = (
 )
 
 
-def _insight_period_days(period: str) -> int | None:
-    return {"1W": 7, "1M": 30, "3M": 90, "1Y": 365}.get(period.upper())
+def _insight_date(value: object) -> datetime | None:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _build_history_insight(points: list[dict]) -> dict:
@@ -1145,19 +1159,23 @@ def _build_history_insight(points: list[dict]) -> dict:
     rows: list[dict] = []
     changes: list[float] = []
     for index, point in enumerate(points):
-        value = float(point.get("total_value", 0) or 0)
+        value = _finite_number(point.get("total_value"))
+        if value is None:
+            # 原始快照仍参与区间校验，不能用相邻快照替换无效的区间端点。
+            continue
         change = None
         change_pct = None
-        if index > 0:
-            previous = float(points[index - 1].get("total_value", 0) or 0)
-            change = round(value - previous, 2)
-            if previous > 0:
-                change_pct = round(change / previous * 100, 2)
-                changes.append(change_pct)
+        previous = _finite_number(points[index - 1].get("total_value")) if index else None
+        if previous is not None:
+            change = _finite_number(round(value - previous, 2))
+            if previous > 0 and change is not None:
+                change_pct = _finite_number(round(change / previous * 100, 2))
+                if change_pct is not None:
+                    changes.append(change_pct)
         rows.append({
             "date": str(point.get("date", "")),
             "total_value": round(value, 2),
-            "profit": round(float(point.get("profit", 0) or 0), 2),
+            "profit": (lambda v: round(v, 2) if v is not None else None)(_finite_number(point.get("profit"))),
             "day_change": change,
             "day_change_pct": change_pct,
             "is_anomaly": False,
@@ -1167,7 +1185,8 @@ def _build_history_insight(points: list[dict]) -> dict:
     anomaly_reason = None
     # 用当前点之前的变化估计范围，避免异常值把自己的阈值抬高。
     if len(changes) >= 5:
-        for row_index, row in enumerate(rows[1:], start=0):
+        valid_rows = (row for row in rows if row["day_change_pct"] is not None)
+        for row_index, row in enumerate(valid_rows):
             value = row.get("day_change_pct")
             prior = changes[:row_index]
             if value is None or len(prior) < 4:
@@ -1197,25 +1216,224 @@ def _build_history_insight(points: list[dict]) -> dict:
         "anomaly_date": anomaly_date,
         "anomaly_reason": anomaly_reason,
         "data_sufficiency": "ready" if len(rows) >= 2 else "insufficient",
-        "note": "历史数据基于组合资产快照，未扣除期间现金流。",
+        "note": "历史趋势及相邻快照的资产变化（day_change）未扣除申购、赎回现金流。",
     }
 
 
-def _fetch_index_return(code: str, cutoff: str | None) -> float | None:
-    """读取指数日线并计算区间涨跌幅；失败时返回 None。"""
+def _load_cash_flow_records() -> list[dict]:
+    """卖出后仍需保留该批次的买入成本和实际到账金额。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT buy_date, buy_amount, fee, is_sold, sell_date, sell_amount, created_at "
+            "FROM holdings"
+        ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def _load_history_and_cash_flows(period: str) -> tuple[list[dict], list[dict] | None]:
+    """同一连接同一读事务内取快照与交易记录，避免并发写造成混读。
+
+    快照与现金流必须来自同一时点状态：分开读时，并发卖出+买入可能让
+    旧快照配上新交易记录，成本对账仍通过但收益被算错。
+    """
+    days = {"1W": 7, "1M": 30, "3M": 90, "1Y": 365}.get(period)
+    cutoff = (datetime.now() - timedelta(days=days)).date().isoformat() if days else None
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN")
+        if cutoff:
+            rows = conn.execute(
+                "SELECT date, total_value, total_cost, profit, profit_rate "
+                "FROM portfolio_snapshots WHERE date >= ? ORDER BY date ASC",
+                [cutoff],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT date, total_value, total_cost, profit, profit_rate "
+                "FROM portfolio_snapshots ORDER BY date ASC"
+            ).fetchall()
+        points = [
+            {
+                "date": row["date"],
+                "total_value": row["total_value"],
+                "total_cost": row["total_cost"],
+                "profit": row["profit"],
+                "profit_rate": row["profit_rate"],
+            }
+            for row in rows
+        ]
+        records = [
+            _row_to_dict(row)
+            for row in conn.execute(
+                "SELECT buy_date, buy_amount, fee, is_sold, sell_date, sell_amount, created_at "
+                "FROM holdings"
+            ).fetchall()
+        ]
+        conn.execute("COMMIT")
+        return points, records
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _calculate_portfolio_return(points: list[dict], records: list[dict] | None) -> dict:
+    """以写操作后的首末快照为界，按自然日计算 Modified Dietz 收益率。"""
+    from decimal import Decimal
+
+    def amount(value: object) -> Decimal | None:
+        number = _finite_number(value)
+        return Decimal(str(number)) if number is not None else None
+
+    start = _insight_date(points[0].get("date")) if points else None
+    end = _insight_date(points[-1].get("date")) if points else None
+    result = {
+        "portfolio_start_date": start.date().isoformat() if start else None,
+        "portfolio_end_date": end.date().isoformat() if end else None,
+        "portfolio_return_pct": None,
+        "return_method": None,
+        "net_cash_flow": None,
+        "cash_flow_count": None,
+        "reason": None,
+    }
+
+    def unavailable(reason: str) -> dict:
+        return {**result, "reason": reason}
+
+    if len(points) < 2:
+        return unavailable("组合区间内不足两条估值快照。")
+    if start is None or end is None or start >= end:
+        return unavailable("组合首末快照日期无效或未跨日。")
+    if records is None:
+        return unavailable("无法读取组合交易记录，无法核实申赎现金流。")
+
+    net = weighted_days = cost_delta = gross_buys = Decimal(0)
+    count = 0
+    for record in records:
+        # 所有批次均须校验，不能把无法定位的现金流当成零。
+        buy = _insight_date(record.get("buy_date"))
+        principal = amount(record.get("buy_amount"))
+        fee = amount(record.get("fee"))
+        if buy is None:
+            return unavailable("组合持仓的买入日期缺失或无效。")
+        if principal is None or fee is None or principal < 0 or fee < 0:
+            return unavailable("组合持仓的买入金额或手续费无效。")
+        cost = principal + fee
+        is_sold = record.get("is_sold")
+        if is_sold not in (0, 1, True, False):
+            return unavailable("组合持仓的卖出状态无效。")
+        if not is_sold and (record.get("sell_date") is not None or record.get("sell_amount") is not None):
+            return unavailable("组合未卖持仓带有卖出信息，记录不一致。")
+        # 回填拦截：录入日晚于末快照日、但交易日在区间内，说明末快照
+        # 未包含这笔交易；录入日在区间内而买入日在首日之前，说明首快照
+        # 未包含它。两种情况快照与现金流都不在同一口径，判不可用。
+        # created_at 缺失（旧记录/测试构造）时不做此校验，靠成本对账兜底。
+        created_raw = record.get("created_at")
+        if created_raw is not None:
+            created = _insight_date(str(created_raw)[:10])
+            if created is None:
+                return unavailable("组合持仓的录入时间无效。")
+            sell_day = _insight_date(record.get("sell_date")) if is_sold else None
+            if created > end and (start < buy <= end or (sell_day and start < sell_day <= end)):
+                return unavailable("组合有末快照日之后补录的区间内交易，快照未包含该现金流。")
+            if start < created <= end and buy <= start:
+                return unavailable("组合有区间内补录的期初前买入，首快照未包含该持仓。")
+        # 首日交易已反映在期初估值中。末日交易计入净额，权重为零。
+        if start < buy <= end:
+            net += cost
+            weighted_days += cost * (end - buy).days
+            cost_delta += cost
+            gross_buys += cost
+            count += 1
+
+        if is_sold:
+            sell = _insight_date(record.get("sell_date"))
+            proceeds = amount(record.get("sell_amount"))
+            if sell is None or sell < buy:
+                return unavailable("组合已卖出持仓的卖出日期缺失或无效。")
+            if proceeds is None or proceeds < 0:
+                return unavailable("组合已卖出持仓的实际到账金额缺失或无效。")
+            if start < sell <= end:
+                net -= proceeds
+                weighted_days -= proceeds * (end - sell).days
+                cost_delta -= cost
+                count += 1
+
+    net_value = _finite_number(net)
+    if net_value is None:
+        return unavailable("组合净现金流超出可表示范围。")
+    result.update(net_cash_flow=round(net_value, 2), cash_flow_count=count)
+    v0, v1 = amount(points[0].get("total_value")), amount(points[-1].get("total_value"))
+    if v0 is None or v1 is None or v0 < 0 or v1 < 0:
+        return unavailable("组合首末快照的资产估值缺失或无效。")
+    c0, c1 = amount(points[0].get("total_cost")), amount(points[-1].get("total_cost"))
+    if c0 is None or c1 is None or c0 < 0 or c1 < 0:
+        return unavailable("组合首末快照的持仓成本缺失或无效。")
+    # 只核对成本增量。区间内买入又卖出的批次成本相抵，现金流仍需分别加权。
+    # 对账失败时净现金流本身也不可信，一并置空，避免被误读为"确认无申赎"。
+    if abs(c1 - c0 - cost_delta) > Decimal("0.05") + Decimal("0.000000001"):
+        result.update(net_cash_flow=None, cash_flow_count=None)
+        return unavailable("组合持仓成本与快照对账失败，可能存在删除、回填或修改交易的情况。")
+
+    days = (end - start).days
+    # 分子和分母同乘区间天数，避免逐笔舍入权重。
+    capital_days = v0 * days + weighted_days
+    if capital_days <= 0:
+        return unavailable("组合区间加权本金不大于零，无法计算收益率。")
+    # 提前清仓后末快照仍在很久之后时，加权本金趋近于零，Dietz 收益率
+    # 会被放大到失真（如 D1 清仓、D10 零资产快照）。平均占用本金不足
+    # 期初市值+区间买入的 5% 时判不可用，不输出放大后的数字。
+    gross_capital = v0 + gross_buys
+    if gross_capital > 0 and capital_days < gross_capital * days * Decimal("0.05"):
+        return unavailable("组合在区间早期已基本清仓，加权本金过小，区间收益率不可靠。")
+    pct = _finite_number((v1 - v0 - net) * days * 100 / capital_days)
+    if pct is None:
+        return unavailable("组合区间收益率超出可表示范围。")
+    return {**result, "portfolio_return_pct": round(pct, 2), "return_method": "modified_dietz"}
+
+
+def _fetch_index_return(code: str, start_date: str, end_date: str) -> dict | None:
+    """两端仅可向前查找不超过十个自然日的有效收盘价。"""
+    start, end = _insight_date(start_date), _insight_date(end_date)
+    if start is None or end is None or start >= end:
+        return None
     try:
         from models.market import NavPeriod
         from services import market_service
 
         points = market_service.index_kline(code, NavPeriod.DAILY)
-        if not points:
+        closes = {}
+        for point in points or ():
+            day = _insight_date(point.date)
+            price = _finite_number(point.close)
+            # 同日重复保留最后一条有效收盘价；无效记录不覆盖有效值。
+            if day is not None and day <= end and price is not None and price > 0:
+                closes[day] = price
+        days = sorted(closes)
+        first = next((day for day in reversed(days) if day <= start), None)
+        if first is None or not days:
             return None
-        visible = [p for p in points if not cutoff or p.date >= cutoff]
-        if len(visible) < 2:
+        # 两端映射到同一交易日（如周六~周日）时指数收益为 0，是合法结果。
+        last = days[-1]
+        if last < first:
             return None
-        first = float(visible[0].close)
-        last = float(visible[-1].close)
-        return round((last / first - 1) * 100, 2) if first else None
+        if (start - first).days > 10 or (end - last).days > 10:
+            return None
+        pct = _finite_number((closes[last] / closes[first] - 1) * 100)
+        if pct is None:
+            return None
+        return {
+            "return_pct": round(pct, 2),
+            "start_date": first.date().isoformat(),
+            "end_date": last.date().isoformat(),
+        }
     except Exception as exc:
         logger.warning("portfolio insight index return failed for %s: %s", code, exc)
         return None
@@ -1356,32 +1574,41 @@ def insights(period: str = "1M") -> dict:
     if stale_count:
         risk_notes.append("部分基金净值待更新，收益归因可能不完整。")
 
-    history_points = portfolio_history(period)
+    try:
+        history_points, records = _load_history_and_cash_flows(period)
+    except Exception:
+        logger.exception("portfolio insight history/cash flow lookup failed")
+        history_points, records = [], None
     history = _build_history_insight(history_points)
-    cutoff = None
-    days = _insight_period_days(period)
-    if days is not None:
-        cutoff = (datetime.now() - timedelta(days=days)).date().isoformat()
-    first_snapshot = next((p for p in history_points if not cutoff or p["date"] >= cutoff), None)
-    last_snapshot = history_points[-1] if history_points else None
-    portfolio_period_return = None
-    if first_snapshot and last_snapshot and float(first_snapshot.get("total_value", 0) or 0) > 0 and first_snapshot is not last_snapshot:
-        portfolio_period_return = round((float(last_snapshot["total_value"]) / float(first_snapshot["total_value"]) - 1) * 100, 2)
+    portfolio = _calculate_portfolio_return(history_points, records)
+    start = portfolio["portfolio_start_date"]
+    end = portfolio["portfolio_end_date"]
+    portfolio_return = portfolio["portfolio_return_pct"]
 
     market_results: list[dict] = []
     with ThreadPoolExecutor(max_workers=len(_INSIGHT_INDEXES)) as executor:
-        futures = {code: executor.submit(_fetch_index_return, code, cutoff) for code, _ in _INSIGHT_INDEXES}
+        futures = {
+            code: executor.submit(_fetch_index_return, code, start, end)
+            for code, _ in _INSIGHT_INDEXES
+            if start and end and start < end
+        }
         for code, name in _INSIGHT_INDEXES:
-            index_return = futures[code].result()
-            available = portfolio_period_return is not None and index_return is not None
+            index = futures[code].result() if code in futures else None
+            index_return = index["return_pct"] if index else None
+            available = portfolio_return is not None and index_return is not None
+            reason = portfolio["reason"]
+            if not reason and index_return is None:
+                reason = "指数缺少可与组合起止估值日对齐的有效收盘价。"
             market_results.append({
+                **portfolio,
                 "code": code,
                 "name": name,
-                "portfolio_return_pct": portfolio_period_return,
+                "index_start_date": index["start_date"] if index else None,
+                "index_end_date": index["end_date"] if index else None,
                 "index_return_pct": index_return,
-                "relative_return_pct": round(portfolio_period_return - index_return, 2) if available else None,
+                "relative_return_pct": round(portfolio_return - index_return, 2) if available else None,
                 "available": available,
-                "reason": None if available else "组合或指数在所选区间缺少足够历史数据。",
+                "reason": reason,
             })
 
     review_context = [
@@ -1429,5 +1656,11 @@ def insights(period: str = "1M") -> dict:
         "market_comparison": market_results,
         "history": history,
         "review_context": review_context,
-        "notes": ["收益归因使用最近两次可用净值；场外基金通常为 T-1 净值。", "历史趋势基于资产快照，未扣除期间现金流。"],
+        "notes": [
+            "收益归因使用最近两次可用净值。场外基金通常为 T-1 净值。",
+            "组合区间收益率采用 Modified Dietz（修正迪茨法），已剔除申购、赎回现金流。",
+            "指数按组合实际起止估值日对齐，两端分别取当日或此前最近的有效收盘价，最多回退 10 个自然日。",
+            "历史趋势中的 day_change 表示相邻快照的资产变化，未扣除申购、赎回现金流。",
+            "区间收益以现存交易记录为准；删除或修改历史交易会使历史区间收益失真，成本对账只能拦截其中一部分。",
+        ],
     }

@@ -179,7 +179,7 @@ export default function PortfolioInsightsPage() {
 
             <section className="rounded-2xl border border-border bg-background p-4 sm:p-5">
               <div className="mb-4 flex items-start justify-between"><div><h2 className="font-semibold">相对市场表现</h2><p className="mt-1 text-xs text-muted-foreground">区间：{period}</p></div><ArrowUpRight className="h-5 w-5 text-muted-foreground" /></div>
-              <div className="space-y-2">{markets.map((market) => <div key={market.code} className="flex items-center justify-between rounded-xl border border-border px-3 py-2.5"><div><div className="text-sm font-medium">{market.name}</div><div className="text-xs text-muted-foreground">组合 {signedPercent(market.portfolio_return_pct)} · 指数 {signedPercent(market.index_return_pct)}</div></div><div className={`text-right text-sm font-semibold ${market.available ? tone(market.relative_return_pct ?? 0) : "text-muted-foreground"}`}>{market.available ? `相对 ${signedPercent(market.relative_return_pct)}` : "数据不足"}</div></div>)}</div>
+              <div className="space-y-2">{markets.map((market) => <div key={market.code} className="flex items-center justify-between rounded-xl border border-border px-3 py-2.5"><div><div className="text-sm font-medium">{market.name}</div><div className="text-xs text-muted-foreground">组合 {signedPercent(market.portfolio_return_pct)} · 指数 {signedPercent(market.index_return_pct)}</div>{market.portfolio_start_date && market.portfolio_end_date && <div className="text-xs text-muted-foreground">组合估值日 {market.portfolio_start_date} ~ {market.portfolio_end_date}{(market.index_start_date !== market.portfolio_start_date || market.index_end_date !== market.portfolio_end_date) && market.index_start_date && market.index_end_date ? ` · 指数交易日 ${market.index_start_date} ~ ${market.index_end_date}` : ""}</div>}{!market.available && market.reason && <div className="text-xs text-muted-foreground">{market.reason}</div>}</div><div className={`text-right text-sm font-semibold ${market.available ? tone(market.relative_return_pct ?? 0) : "text-muted-foreground"}`}>{market.available ? `相对 ${signedPercent(market.relative_return_pct)}` : "数据不足"}</div></div>)}</div>
             </section>
           </div>
 
@@ -188,7 +188,7 @@ export default function PortfolioInsightsPage() {
             <p className="mt-1 text-xs text-muted-foreground">当前使用真实持仓、净值和快照生成，暂未接入大模型。</p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{data.review_context.map((fact) => <div key={fact.key} className="rounded-xl border border-border bg-background px-3 py-2.5"><div className="text-xs text-muted-foreground">{fact.label}</div><div className="mt-1 text-sm font-medium">{fact.value}</div></div>)}</div>
           </section>
-          <p className="mt-4 text-xs text-muted-foreground">数据说明：场外基金通常为 T-1 净值；历史资产变化未扣除期间现金流；底层重叠仅在真实季报数据可用时判断。</p>
+          <p className="mt-4 text-xs text-muted-foreground">数据说明：场外基金通常为 T-1 净值；组合区间收益率采用 Modified Dietz 法，已剔除申购、赎回现金流，指数按组合实际起止估值日对齐（两端最多向前回退 10 个自然日）；历史趋势的相邻快照资产变化仍包含申赎现金流；底层重叠仅在真实季报数据可用时判断。</p>
         </>
       )}
     </div>

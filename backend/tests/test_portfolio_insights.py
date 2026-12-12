@@ -25,14 +25,17 @@ def test_insights_explains_return_and_marks_missing_market_data(monkeypatch):
     )
     monkeypatch.setattr(
         portfolio_service,
-        "portfolio_history",
-        lambda period: [
-            {"date": "2026-09-11", "total_value": 990, "profit": -10},
-            {"date": "2026-09-12", "total_value": 1000, "profit": 0},
-        ],
+        "_load_history_and_cash_flows",
+        lambda period: (
+            [
+                {"date": "2026-09-11", "total_value": 990, "total_cost": 1000, "profit": -10},
+                {"date": "2026-09-12", "total_value": 1000, "total_cost": 1000, "profit": 0},
+            ],
+            [],
+        ),
     )
     monkeypatch.setattr(portfolio_service, "_build_overlap_pairs", lambda values: ("unavailable", []))
-    monkeypatch.setattr(portfolio_service, "_fetch_index_return", lambda code, cutoff: None)
+    monkeypatch.setattr(portfolio_service, "_fetch_index_return", lambda code, start_date, end_date: None)
 
     result = portfolio_service.insights("1M")
 
@@ -43,6 +46,9 @@ def test_insights_explains_return_and_marks_missing_market_data(monkeypatch):
     assert result["risk"]["overlap_status"] == "unavailable"
     assert len(result["market_comparison"]) == 4
     assert all(not item["available"] for item in result["market_comparison"])
+    assert all(item["portfolio_return_pct"] == 1.01 for item in result["market_comparison"])
+    assert all(item["return_method"] == "modified_dietz" for item in result["market_comparison"])
+    assert all("指数" in item["reason"] for item in result["market_comparison"])
     assert result["history"]["trend"] == "上升"
 
 

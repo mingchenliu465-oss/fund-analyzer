@@ -343,6 +343,13 @@ export interface PortfolioInsights {
   market_comparison: {
     code: string;
     name: string;
+    portfolio_start_date: string | null;
+    portfolio_end_date: string | null;
+    index_start_date: string | null;
+    index_end_date: string | null;
+    return_method: "modified_dietz" | null;
+    net_cash_flow: number | null;
+    cash_flow_count: number | null;
     portfolio_return_pct: number | null;
     index_return_pct: number | null;
     relative_return_pct: number | null;
@@ -350,7 +357,7 @@ export interface PortfolioInsights {
     reason: string | null;
   }[];
   history: {
-    points: { date: string; total_value: number; profit: number; day_change: number | null; day_change_pct: number | null; is_anomaly: boolean }[];
+    points: { date: string; total_value: number; profit: number | null; day_change: number | null; day_change_pct: number | null; is_anomaly: boolean }[];
     trend: string;
     anomaly_detected: boolean;
     anomaly_date: string | null;
