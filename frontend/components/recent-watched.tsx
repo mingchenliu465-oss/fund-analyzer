@@ -28,6 +28,7 @@ export function RecentWatched({ funds }: RecentWatchedProps) {
         return (
         <Link
           key={fund.code}
+          prefetch={false}
           href={`/fund/${fund.code}`}
           className="flex items-center justify-between gap-3 border-b border-border/60 py-2.5 transition-colors last:border-0 hover:bg-muted/40"
         >

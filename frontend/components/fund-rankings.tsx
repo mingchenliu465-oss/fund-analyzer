@@ -28,15 +28,15 @@ export function FundRankings({ funds }: FundRankingsProps) {
           上次成功数据 · 生成于 {snapshotAt.slice(0, 16).replace("T", " ")}
         </p>
       ) : null}
-      <table className="w-full text-sm">
+      <table className="w-full text-sm max-sm:table-fixed">
         <thead>
           <tr className="border-b border-border text-left text-muted-foreground">
-            <th className="px-3 py-2 font-medium">排名</th>
+            <th className="w-10 py-2 text-center font-medium sm:w-16">排名</th>
             <th className="px-3 py-2 font-medium">基金名称</th>
-            <th className="px-3 py-2 font-medium">代码</th>
-            <th className="px-3 py-2 font-medium">类型</th>
-            <th className="px-3 py-2 text-right font-medium">近一年收益</th>
-            <th className="px-3 py-2 text-right font-medium">风险等级</th>
+            <th className="hidden px-3 py-2 sm:table-cell font-medium">代码</th>
+            <th className="hidden px-3 py-2 sm:table-cell font-medium">类型</th>
+            <th className="w-24 py-2 text-right font-medium sm:w-auto sm:px-3">近一年收益</th>
+            <th className="hidden px-3 py-2 sm:table-cell text-right font-medium">风险等级</th>
           </tr>
         </thead>
         <tbody>
@@ -49,7 +49,7 @@ export function FundRankings({ funds }: FundRankingsProps) {
               key={fund.code || `fund-${index}`}
               className="border-b border-border last:border-0 transition-colors hover:bg-muted/40"
             >
-              <td className="px-3 py-2.5">
+              <td className="py-2.5 text-center">
                 <span
                   className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-semibold ${
                     index < 3 ? "bg-foreground text-background" : "bg-muted text-muted-foreground"
@@ -59,14 +59,17 @@ export function FundRankings({ funds }: FundRankingsProps) {
                 </span>
               </td>
               <td className="px-3 py-2.5">
-                <Link href={`/fund/${fund.code}`} className="font-medium hover:text-accent">
+                <Link prefetch={false} href={`/fund/${fund.code}`} className="block font-medium [overflow-wrap:anywhere] hover:text-accent">
                   {fund.name ?? "—"}
+                  <span className="mt-1 block text-xs font-normal text-muted-foreground sm:hidden">
+                    {[fund.code, fund.type, fund.riskLevel].filter(Boolean).join(" · ")}
+                  </span>
                 </Link>
               </td>
-              <td className="px-3 py-2.5 text-muted-foreground">{fund.code}</td>
-              <td className="px-3 py-2.5 text-muted-foreground">{fund.type ?? "—"}</td>
+              <td className="hidden px-3 py-2.5 text-muted-foreground sm:table-cell">{fund.code}</td>
+              <td className="hidden px-3 py-2.5 text-muted-foreground sm:table-cell">{fund.type ?? "—"}</td>
               <td
-                className={`px-3 py-2.5 text-right font-medium tabular-nums ${
+                className={`py-2.5 text-right font-medium sm:px-3 tabular-nums ${
                   ret == null
                     ? "text-muted-foreground"
                     : ret >= 0
@@ -76,7 +79,7 @@ export function FundRankings({ funds }: FundRankingsProps) {
               >
                 {formatPercent(ret)}
               </td>
-              <td className="px-3 py-2.5 text-right">
+              <td className="hidden px-3 py-2.5 text-right sm:table-cell">
                 <Badge variant="outline">{fund.riskLevel ?? "—"}</Badge>
               </td>
             </tr>

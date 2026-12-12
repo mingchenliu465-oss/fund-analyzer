@@ -1,15 +1,17 @@
 @import "tailwindcss";
 
 :root {
+  --font-geist-sans: system-ui, "Microsoft YaHei", sans-serif;
+  --font-geist-mono: Consolas, monospace;
   --background: #ffffff;
-  --foreground: #171717;
+  --foreground: #172535;
   --muted: #f5f5f7;
-  --muted-foreground: #6e6e73;
+  --muted-foreground: #5d6b79;
   --border: #e5e5e7;
-  --accent: #0071e3;
+  --accent: #155e75;
   --accent-foreground: #ffffff;
-  --positive: #ff3b30;
-  --negative: #00a550;
+  --positive: #cc3434;
+  --negative: #087955;
   --warning: #ff9500;
 }
 
@@ -35,7 +37,7 @@
     --muted: #1d1d1f;
     --muted-foreground: #a1a1a6;
     --border: #2c2c2e;
-    --accent: #0a84ff;
+    --accent: #74d5ef;
     --positive: #ff453a;
     --negative: #30d158;
     --warning: #ff9f0a;
