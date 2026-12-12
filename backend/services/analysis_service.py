@@ -62,16 +62,21 @@ def _bootstrap_volatility_ci(
         return None
 
     block_size = max(2, round(sample_size ** (1 / 3)))
-    valid_starts = _valid_block_starts(sample_size, block_size, break_before or set())
-    # 极端分段（每段都短于区块）时合法起点可能只剩环绕区块一个，
-    # 600 次抽样会重复同一区块、给出虚假零宽区间。合法起点过少或
-    # 可被抽到的位置覆盖率过低时判不可用，不输出退化区间。
+    # 有缺口断点时，序列首尾同样不相邻：把下标 0 也视为断点，
+    # 禁止环绕区块把尾段与首段拼成连续区块。
+    breaks = set(break_before or set())
+    if breaks:
+        breaks.add(0)
+    valid_starts = _valid_block_starts(sample_size, block_size, breaks)
+    # 任一观测若无法进入任何合法区块（如孤立短段中的极端收益），
+    # Bootstrap 样本会系统性漏掉它、严重低估波动区间；合法起点过少
+    # 也会退化成重复抽同一区块。两种情况都判不可用，不输出假区间。
     covered = {
         (int(start) + offset) % sample_size
         for start in valid_starts
         for offset in range(block_size)
     }
-    if len(valid_starts) < 5 or len(covered) < sample_size * 0.8:
+    if len(valid_starts) < 5 or len(covered) < sample_size:
         return None
     seed = 20_261_005 + sum(ord(char) for char in code)
     estimates = np.empty(600, dtype=float)
@@ -121,9 +126,16 @@ def statistics_audit(
     usable = frame.assign(_basis=basis)
     usable = usable[usable["_basis"].notna() & (usable["_basis"] > 0)]
     usable = usable.sort_values("净值日期").drop_duplicates("净值日期", keep="last")
-    # 正常周末间隔 3 天，春节长假可达 9～10 天，超过 10 个自然日才视为数据缺口。
-    max_gap_days = 10
-    across_gap = usable["净值日期"].dt.normalize().diff().dt.days > max_gap_days
+    # 周末间隔 3 天、短假 4 天；更长的间隔（长假或数据缺失）产生的
+    # 是多日累计收益，不能当作单日收益计入波动率，排除并标记断点。
+    # 代价是春节长假后首个收益也被排除——宁可少一个观测，不混口径。
+    max_gap_days = 4
+    spacings = usable["净值日期"].dt.normalize().diff().dt.days
+    across_gap = spacings > max_gap_days
+    # 低频披露（如周频净值）时每个收益都是多日收益，按日频 sqrt(252)
+    # 年化会系统性高估波动率；中位间隔明显大于 1 天时停算置信区间。
+    median_spacing = float(spacings.dropna().median()) if len(spacings.dropna()) else 1.0
+    low_frequency = median_spacing > 1.5
     excluded_count = int(across_gap.sum())
     raw_returns = usable["_basis"].pct_change(fill_method=None)
     returns = raw_returns.mask(across_gap).dropna()
@@ -171,8 +183,15 @@ def statistics_audit(
             f"排除 {excluded_count} 个跨缺口收益，未计入波动率和异常标记"
             f"（相邻有效净值间隔超过 {max_gap_days} 个自然日）。"
         )
-    volatility_ci = _bootstrap_volatility_ci(returns_array, upper, break_before)
-    if len(returns_array) < 20:
+    volatility_ci = (
+        None if low_frequency else _bootstrap_volatility_ci(returns_array, upper, break_before)
+    )
+    if low_frequency:
+        notes.append(
+            f"净值披露间隔中位数为 {median_spacing:.0f} 个自然日，非日频序列，"
+            "暂不按日频口径计算波动率置信区间。"
+        )
+    elif len(returns_array) < 20:
         notes.append("有效日收益少于 20 个，暂不计算波动率置信区间。")
     elif volatility_ci is None:
         notes.append("日收益含非有限值或数据缺口后无合法区块，暂不计算波动率置信区间。")

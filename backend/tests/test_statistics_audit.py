@@ -49,7 +49,9 @@ def test_audit_excludes_returns_across_large_nav_gaps():
     assert any("排除 1 个跨缺口收益" in note for note in result.notes)
 
 
-def test_audit_keeps_weekend_and_ten_day_holiday_returns():
+def test_audit_keeps_weekend_return_but_excludes_long_gap_return():
+    # 周五->周一（3 天）是正常单日收益；10 天间隔是多日累计收益，
+    # 无论长假还是数据缺失都不能当单日收益计入波动率。
     frame = _nav_frame([1.0, 1.01, 1.02])
     monday = pd.Timestamp.now().normalize() - pd.offsets.Week(weekday=0)
     friday = monday - pd.Timedelta(days=3)
@@ -57,8 +59,22 @@ def test_audit_keeps_weekend_and_ten_day_holiday_returns():
     with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
         result = analysis_service.statistics_audit("000001")
 
-    assert result.valid_returns == 2
-    assert not any("跨缺口收益" in note for note in result.notes)
+    assert result.valid_returns == 1
+    assert any("排除 1 个跨缺口收益" in note for note in result.notes)
+
+
+def test_audit_weekly_nav_does_not_annualize_as_daily():
+    # 周频净值：20 个周收益不能按 sqrt(252) 当日收益年化。
+    cumulative = list(1.0 + 0.01 * np.arange(21))
+    frame = _nav_frame(cumulative)
+    frame["净值日期"] = pd.date_range(
+        end=pd.Timestamp.now().normalize(), periods=21, freq="7D"
+    )
+    with patch.object(analysis_service.fund_service, "nav_history", return_value=frame):
+        result = analysis_service.statistics_audit("000001")
+
+    assert result.volatility_ci is None
+    assert any("非日频" in note for note in result.notes)
 
 
 def test_audit_is_reproducible_and_reports_insufficient_history():

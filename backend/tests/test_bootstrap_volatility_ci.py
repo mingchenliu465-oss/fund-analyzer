@@ -74,3 +74,11 @@ def test_extreme_segmentation_does_not_return_degenerate_ci():
     returns = np.linspace(-0.03, 0.03, 21)
     breaks = set(range(1, 20, 2))
     assert _bootstrap_volatility_ci(returns, "000001", breaks) is None
+
+
+def test_isolated_segment_observation_blocks_ci():
+    # 中间孤立段的极端收益无法进入任何合法区块时，区间会系统性
+    # 低估波动率，必须判不可用而不是输出过窄区间。
+    returns = np.tile([0.001, -0.001], 10)
+    returns[10] = 0.10
+    assert _bootstrap_volatility_ci(returns, "000001", {10, 11}) is None
