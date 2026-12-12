@@ -30,6 +30,14 @@ import {
   getPortfolioInsights,
   formatCurrency,
 } from "@/services/fund";
+import {
+  isConcentrationUnavailable,
+  isInsightsEmpty,
+  isInsightsUnavailable,
+  returnToneClass,
+  signedCurrencyOrUnavailable,
+  signedPercentOrUnavailable,
+} from "./insights-view";
 
 const periods: { key: PortfolioHistoryPeriod; label: string }[] = [
   { key: "1W", label: "1周" },
@@ -39,10 +47,6 @@ const periods: { key: PortfolioHistoryPeriod; label: string }[] = [
   { key: "ALL", label: "全部" },
 ];
 
-function signedCurrency(value: number) {
-  return `${value >= 0 ? "+" : "−"}${formatCurrency(Math.abs(value), 2)}`;
-}
-
 function signedPercent(value: number | null) {
   if (value == null) return "—";
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
@@ -50,6 +54,11 @@ function signedPercent(value: number | null) {
 
 function tone(value: number) {
   return value >= 0 ? "text-positive" : "text-negative";
+}
+
+// 贡献金额恒为真实数值（不可用持仓不进 contributions），与 headline 的 null 语义不同。
+function signedContribution(value: number) {
+  return `${value >= 0 ? "+" : "−"}${formatCurrency(Math.abs(value), 2)}`;
 }
 
 export default function PortfolioInsightsPage() {
@@ -104,8 +113,11 @@ export default function PortfolioInsightsPage() {
   }
 
   const { headline, return_explanation: explanation, risk, market_comparison: markets, history } = data;
-  const hasHoldings = explanation.contributions.length > 0;
   const navUnavailable = data.data_status === "unavailable";
+  // unavailable 时 contributions 为空但持仓真实存在，不能误报「还没有组合数据」。
+  const showEmpty = isInsightsEmpty(data.data_status) && explanation.contributions.length === 0;
+  const unavailable = isInsightsUnavailable(data.data_status);
+  const concentrationUnavailable = isConcentrationUnavailable(data.data_status, risk.concentration_level);
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -124,7 +136,7 @@ export default function PortfolioInsightsPage() {
 
       {loading ? (
         <div className="py-24 text-center text-sm text-muted-foreground">正在整理你的组合数据…</div>
-      ) : !hasHoldings ? (
+      ) : showEmpty ? (
         <div className="rounded-2xl border border-dashed border-border bg-muted/30 p-16 text-center">
           <Target className="mx-auto h-10 w-10 text-muted-foreground/40" />
           <h2 className="mt-4 text-lg font-semibold">{navUnavailable ? "持仓净值暂时不可用" : "还没有组合数据"}</h2>
@@ -137,32 +149,38 @@ export default function PortfolioInsightsPage() {
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <div><div className="text-xs text-muted-foreground">今日结论</div><div className="mt-1 text-xl font-semibold leading-relaxed">{headline.sentence}</div></div>
               <div className="grid grid-cols-2 gap-3 sm:min-w-[260px]">
-                <div className="rounded-xl border border-border bg-background/70 p-3"><div className="text-xs text-muted-foreground">今日收益</div><div className={`mt-1 text-lg font-semibold tabular-nums ${tone(headline.today_return)}`}>{signedCurrency(headline.today_return)}</div></div>
-                <div className="rounded-xl border border-border bg-background/70 p-3"><div className="text-xs text-muted-foreground">今日收益率</div><div className={`mt-1 text-lg font-semibold tabular-nums ${tone(headline.today_return_pct)}`}>{signedPercent(headline.today_return_pct)}</div></div>
+                <div className="rounded-xl border border-border bg-background/70 p-3"><div className="text-xs text-muted-foreground">今日收益</div><div className={`mt-1 text-lg font-semibold tabular-nums ${returnToneClass(headline.today_return)}`}>{signedCurrencyOrUnavailable(headline.today_return)}</div></div>
+                <div className="rounded-xl border border-border bg-background/70 p-3"><div className="text-xs text-muted-foreground">今日收益率</div><div className={`mt-1 text-lg font-semibold tabular-nums ${returnToneClass(headline.today_return_pct)}`}>{signedPercentOrUnavailable(headline.today_return_pct)}</div></div>
               </div>
             </div>
             {data.data_status === "partial" && <p className="mt-4 border-t border-accent/10 pt-3 text-xs text-amber-700 dark:text-amber-300">部分基金行情待更新，当前解释可能不完整。</p>}
+            {unavailable && <p className="mt-4 border-t border-accent/10 pt-3 text-xs text-muted-foreground">全部持仓净值暂时不可用：今日收益、收益来源与集中度均未计算（不是 0，也不是空仓）。净值恢复后这里会自动重新生成。</p>}
           </section>
 
           <div className="mb-6 grid gap-6 lg:grid-cols-2">
             <section className="rounded-2xl border border-border bg-background p-4 sm:p-5">
               <div className="mb-4 flex items-start justify-between"><div><h2 className="font-semibold">今天的收益来自哪里</h2><p className="mt-1 text-xs text-muted-foreground">按基金贡献排序，正数是帮忙，负数是拖累</p></div><Activity className="h-5 w-5 text-muted-foreground" /></div>
+              {explanation.contributions.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-border px-3 py-6 text-center text-sm text-muted-foreground">持仓净值不可用，暂无法拆解今日收益来源。</p>
+              ) : (
               <div className="space-y-2">
                 {explanation.contributions.map((item) => (
                   <div key={item.fund_code} className="flex items-center justify-between rounded-xl border border-border px-3 py-2.5">
                     <div className="min-w-0"><div className="truncate text-sm font-medium">{item.fund_name}</div><div className="text-xs text-muted-foreground">{item.fund_code} · 涨跌 {signedPercent(item.change_pct)}</div></div>
-                    <div className={`ml-3 text-right text-sm font-semibold tabular-nums ${tone(item.contribution)}`}>{item.nav_stale ? "待更新" : signedCurrency(item.contribution)}<div className="text-xs font-normal text-muted-foreground">贡献占比 {Math.abs(item.contribution_rate * 100).toFixed(1)}%</div></div>
+                    <div className={`ml-3 text-right text-sm font-semibold tabular-nums ${tone(item.contribution)}`}>{item.nav_stale ? "待更新" : signedContribution(item.contribution)}<div className="text-xs font-normal text-muted-foreground">贡献占比 {Math.abs(item.contribution_rate * 100).toFixed(1)}%</div></div>
                   </div>
                 ))}
               </div>
+              )}
             </section>
 
             <section className="rounded-2xl border border-border bg-background p-4 sm:p-5">
               <div className="mb-4 flex items-start justify-between"><div><h2 className="font-semibold">我的组合有什么风险</h2><p className="mt-1 text-xs text-muted-foreground">基于当前持仓市值计算</p></div><ShieldAlert className="h-5 w-5 text-muted-foreground" /></div>
               <div className="mb-4 grid grid-cols-2 gap-3">
-                <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">集中度</div><div className="mt-1 text-xl font-semibold">{risk.concentration_level}</div><div className="mt-1 text-xs text-muted-foreground">HHI {risk.hhi.toFixed(0)}</div></div>
-                <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">最大持仓</div><div className="mt-1 truncate text-sm font-semibold">{risk.max_holding.fund_name ?? "—"}</div><div className="mt-1 text-xs text-muted-foreground">占比 {risk.max_holding.weight_pct.toFixed(1)}%</div></div>
+                <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">集中度</div><div className={`mt-1 text-xl font-semibold ${concentrationUnavailable ? "text-muted-foreground" : ""}`}>{concentrationUnavailable ? "不可用" : risk.concentration_level}</div><div className="mt-1 text-xs text-muted-foreground">{concentrationUnavailable ? "净值不可用，未计算 HHI" : `HHI ${risk.hhi.toFixed(0)}`}</div></div>
+                <div className="rounded-xl bg-muted/40 p-3"><div className="text-xs text-muted-foreground">最大持仓</div><div className="mt-1 truncate text-sm font-semibold">{concentrationUnavailable ? <span className="text-muted-foreground">不可用</span> : (risk.max_holding.fund_name ?? "—")}</div><div className="mt-1 text-xs text-muted-foreground">{concentrationUnavailable ? "净值不可用，未计算占比" : `占比 ${risk.max_holding.weight_pct.toFixed(1)}%`}</div></div>
               </div>
+              {risk.allocation.length === 0 && <p className="text-sm text-muted-foreground">资产配置暂不可用（持仓净值未取得）。</p>}
               <div className="space-y-2.5">
                 {risk.allocation.map((item) => <div key={item.category}><div className="mb-1 flex justify-between text-xs"><span>{item.category}</span><span className="tabular-nums">{item.weight_pct.toFixed(1)}%</span></div><div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, item.weight_pct)}%` }} /></div></div>)}
               </div>

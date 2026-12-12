@@ -371,10 +371,12 @@ export interface PortfolioInsightContribution {
 export interface PortfolioInsights {
   period: string;
   generated_at: string;
-  data_status: "ready" | "partial" | "empty" | string;
+  /** ready=完整 / partial=部分净值不可用 / empty=无持仓 / unavailable=全部净值不可用。 */
+  data_status: "ready" | "partial" | "empty" | "unavailable" | string;
   headline: {
-    today_return: number;
-    today_return_pct: number;
+    /** 全部净值不可用时为 null（未计算），不是 0。 */
+    today_return: number | null;
+    today_return_pct: number | null;
     sentence: string;
     data_status: string;
   };
@@ -389,6 +391,7 @@ export interface PortfolioInsights {
   risk: {
     allocation: { category: string; value: number; weight_pct: number; holding_count: number }[];
     max_holding: { fund_code: string | null; fund_name: string | null; value: number; weight_pct: number };
+    /** concentration_level 为「不可用」时以下两项是占位 0，不得当真实集中度展示。 */
     concentration_ratio: number;
     hhi: number;
     concentration_level: string;

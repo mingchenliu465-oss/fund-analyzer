@@ -46,6 +46,7 @@ function TradeForm({
   // ── Sell form state ──
   const [sellDate, setSellDate] = useState(today);
   const [sellNav, setSellNav] = useState(initialSellNav);
+  const [sellNavTouched, setSellNavTouched] = useState(false);
   const [useManualAmount, setUseManualAmount] = useState(false);
   const [sellAmount, setSellAmount] = useState("");
 
@@ -106,6 +107,14 @@ function TradeForm({
     );
     const canConfirmSell = "value" in sell && effectiveAmount > 0;
     const error = "error" in sell ? sell.error : effectiveAmount > 0 ? submitError : "卖出金额必须大于 0";
+    // 当前净值缺失、用户还没填时不是用户填错：中性提示，不用红字报错。
+    // 用户动过该字段（清空/填无效值）后恢复红色校验提示。
+    const navMissingHint =
+      holding.current_nav == null && sellNav.trim() === "" && !sellNavTouched
+        ? "当前净值暂不可用，请手动填写卖出净值（按实际到账额登记时同样需要卖出净值）。"
+        : null;
+    const displayError =
+      navMissingHint && error === "卖出净值必须大于 0" ? null : error;
     const handleConfirmSell = () => {
       if (!canConfirmSell || "error" in sell) return;
       return submit(() => onConfirmSell(holding.id, sell.value));
@@ -127,7 +136,11 @@ function TradeForm({
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">当前净值</span>
-            <span className="font-medium">{holding.current_nav?.toFixed(4) ?? "—"}</span>
+            <span className="font-medium">
+              {holding.current_nav?.toFixed(4) ?? (
+                <span className="text-muted-foreground">不可用</span>
+              )}
+            </span>
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">持仓市值</span>
@@ -156,8 +169,11 @@ function TradeForm({
               type="number"
               step="0.0001"
               value={sellNav}
-              onChange={(e) => setSellNav(e.target.value)}
-              placeholder="自动填入当前净值"
+              onChange={(e) => {
+                setSellNavTouched(true);
+                setSellNav(e.target.value);
+              }}
+              placeholder={holding.current_nav == null ? "当前净值不可用，手动填写" : "自动填入当前净值"}
               className="mt-1 h-10 rounded-xl"
             />
           </div>
@@ -207,7 +223,10 @@ function TradeForm({
           {effectiveAmount > 0 && cost == null && (
             <p className="text-sm text-muted-foreground">成本数据不可用，无法预估实现盈亏</p>
           )}
-          {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+          {navMissingHint && !displayError && (
+            <p className="text-xs text-muted-foreground">{navMissingHint}</p>
+          )}
+          {displayError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{displayError}</p>}
         </div>
 
         {/* Actions */}

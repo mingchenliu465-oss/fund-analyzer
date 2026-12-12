@@ -10,7 +10,6 @@ import { Plus, Search, X, Download, BarChart3 } from "lucide-react";
 import Link from "next/link";
 import {
   CartesianGrid,
-  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -21,40 +20,24 @@ import {
 import {
   FundDetail,
   FundSummary,
-  KlinePoint,
+  NavPoint,
   createLatestRequestGuard,
   getFundDetail,
-  getFundKlineHistory,
+  getFundNavHistory,
   searchFunds,
   formatPercent,
   escapeCsvCell,
 } from "@/services/fund";
+import { buildCompareChart } from "./compare-chart";
 
 const COLORS = ["#0071e3", "#ff3b30", "#00a550", "#ff9500", "#af52de", "#5856d6"];
-
-// The market endpoint keeps the full history for detail-page zooming.  The
-// compare view has no range control, so keep only the latest year here.
-function keepLatestYear(points: KlinePoint[]): KlinePoint[] {
-  if (points.length === 0) return points;
-
-  const timestamp = (date: string) => {
-    const value = /^\d{4}-\d{2}$/.test(date) ? `${date}-01` : date;
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : NaN;
-  };
-  const latest = Math.max(...points.map((point) => timestamp(point.date)));
-  if (!Number.isFinite(latest)) return points;
-
-  const cutoff = new Date(latest);
-  cutoff.setFullYear(cutoff.getFullYear() - 1);
-  return points.filter((point) => timestamp(point.date) >= cutoff.getTime());
-}
 
 interface CompareFund {
   id: string;
   code: string;
   detail: FundDetail | null;
-  kline: KlinePoint[];
+  /** 累计净值历史（归一化口径）。不用 K 线：开放基金无真实 OHLC，K 线接口返回空。 */
+  navHistory: NavPoint[];
   loading: boolean;
   error: string | null;
 }
@@ -97,22 +80,21 @@ export default function ComparePage() {
 
     const id = `f${++nextId.current}`;
     fundIds.current.set(upper, id);
-    setFunds((prev) => [...prev, { id, code: upper, detail: null, kline: [], loading: true, error: null }]);
+    setFunds((prev) => [...prev, { id, code: upper, detail: null, navHistory: [], loading: true, error: null }]);
     suggestionGuard.current.next();
     setQuery("");
     setSuggestions([]);
     setAddingCount((count) => count + 1);
 
     try {
-      const [detail, kline] = await Promise.all([
+      const [detail, navHistory] = await Promise.all([
         getFundDetail(upper),
-        getFundKlineHistory(upper, "1Y"),
+        getFundNavHistory(upper, "1Y"),
       ]);
-      const recentKline = keepLatestYear(kline);
       setFunds((prev) =>
         prev.map((f) =>
           f.id === id
-            ? { ...f, detail, kline: recentKline, loading: false, error: null }
+            ? { ...f, detail, navHistory, loading: false, error: null }
             : f
         )
       );
@@ -136,43 +118,24 @@ export default function ComparePage() {
     setFunds((prev) => prev.filter((f) => f.id !== id));
   };
 
-  // Build comparison chart data from kline points
-  const chartData = useMemo(() => {
-    if (funds.length === 0 || funds.every((f) => f.kline.length === 0)) return [];
-
-    // Build a date-indexed series for every fund.  Do not align by array index:
-    // funds often have different inception dates or missing trading days, so
-    // the i-th point in one series is not necessarily the same date as the
-    // i-th point in another series.
-    const series = funds.map((fund) => {
-      const byDate = new Map<string, number>();
-      let firstClose: number | null = null;
-
-      for (const point of fund.kline) {
-        if (!point.date || !Number.isFinite(point.close)) continue;
-        byDate.set(point.date, point.close);
-        if (firstClose === null && point.close !== 0) firstClose = point.close;
-      }
-
-      return { fund, byDate, firstClose };
-    });
-
-    // Use the union of actual dates so newer funds start at their real
-    // inception date instead of being shifted onto the longest series.
-    const dates = Array.from(
-      new Set(series.flatMap(({ byDate }) => Array.from(byDate.keys())))
-    ).sort();
-
-    return dates.map((date) => {
-      const entry: Record<string, string | number | null> = { date };
-      for (const { fund, byDate, firstClose } of series) {
-        const close = byDate.get(date);
-        entry[fund.id] =
-          close !== undefined && firstClose !== null ? close / firstClose : null;
-      }
-      return entry;
-    });
-  }, [funds]);
+  // 走势图：净值历史共同区间归一化（见 compare-chart.ts 的口径说明）。
+  const chart = useMemo(
+    () =>
+      buildCompareChart(
+        funds.map((fund) => ({ id: fund.id, points: fund.navHistory })),
+      ),
+    [funds],
+  );
+  const chartData = chart.rows;
+  const drawableFunds = funds.filter((fund) => chart.drawableIds.includes(fund.id));
+  // 已加载完成却画不出线的基金必须明说，不能静默少一条线。
+  const undrawableFunds = funds.filter(
+    (fund) => !fund.loading && !fund.error && !chart.drawableIds.includes(fund.id),
+  );
+  const fundColor = (fund: CompareFund) =>
+    COLORS[funds.findIndex((f) => f.id === fund.id) % COLORS.length];
+  const fundLabel = (fund: CompareFund) =>
+    `${fund.detail?.name?.trim() || fund.code}（${fund.code}）`;
 
   const metricRow = (
     label: string,
@@ -311,6 +274,14 @@ export default function ComparePage() {
       </motion.div>
 
       {/* Chart */}
+      {funds.length > 0 && funds.every((f) => !f.loading) && chartData.length === 0 && (
+        <div className="mb-6 rounded-2xl border border-dashed border-border bg-muted/40 p-8 text-center">
+          <p className="text-sm font-medium">收益走势暂不可用</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            已添加基金没有可共用的净值观测日作同一基准（或净值历史不足），不绘制推测曲线。
+          </p>
+        </div>
+      )}
       {chartData.length > 0 && (
         <motion.div
           initial={{ opacity: 0, y: 12 }}
@@ -320,7 +291,29 @@ export default function ComparePage() {
         >
           <div className="mb-4">
             <h3 className="text-base font-semibold tracking-tight">收益走势对比</h3>
-            <p className="text-xs text-muted-foreground">净值归一化走势（全部从 1.0 开始）</p>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              累计净值归一化（分红已计入，不会画出假下跌）：所有基金共用同一基准日
+              {chart.commonStart ? ` ${chart.commonStart} ` : " "}
+              （该日各基金均有真实净值观测）并以该日为 0%，纵轴为相对基准日的累计涨跌；
+              ETF 亦按净值口径，不用场内市价。缺失交易日以直线连接相邻真实观测点，不补造数据。
+            </p>
+            <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              {drawableFunds.map((fund) => (
+                <li key={fund.id} className="inline-flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: fundColor(fund) }}
+                  />
+                  {fundLabel(fund)} · 基准日 {chart.baseDates[fund.id]}
+                </li>
+              ))}
+            </ul>
+            {undrawableFunds.length > 0 && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                未绘入走势：{undrawableFunds.map((fund) => fundLabel(fund)).join("、")}
+                （净值历史不足或与其它基金无共同观测日，下方指标表仍可查看）。
+              </p>
+            )}
           </div>
           <div className="h-[360px] w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -332,6 +325,7 @@ export default function ComparePage() {
                   tickLine={false}
                   tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
                   dy={8}
+                  minTickGap={40}
                 />
                 <YAxis
                   axisLine={false}
@@ -348,34 +342,24 @@ export default function ComparePage() {
                     boxShadow: "0 8px 30px rgba(0,0,0,0.08)",
                   }}
                   itemStyle={{ fontSize: 13 }}
-                  formatter={(value) => [
+                  formatter={(value, name) => [
                     `${((Number(value) - 1) * 100).toFixed(2)}%`,
-                    undefined,
+                    name,
                   ]}
                 />
-                <Legend
-                  verticalAlign="top"
-                  height={36}
-                  iconType="circle"
-                  formatter={(value: string) => {
-                    const fund = funds.find((f) => f.id === value);
-                    return <span className="text-xs">{fund?.detail?.name ?? value}</span>;
-                  }}
-                />
-                {funds
-                  .filter((f) => f.kline.length > 0)
-                  .map((fund, i) => (
-                    <Line
-                      key={fund.id}
-                      type="monotone"
-                      dataKey={fund.id}
-                      stroke={COLORS[i % COLORS.length]}
-                      strokeWidth={2}
-                      dot={false}
-                      activeDot={{ r: 4, strokeWidth: 0, fill: COLORS[i % COLORS.length] }}
-                      connectNulls={false}
-                    />
-                  ))}
+                {drawableFunds.map((fund) => (
+                  <Line
+                    key={fund.id}
+                    type="linear"
+                    dataKey={fund.id}
+                    name={fundLabel(fund)}
+                    stroke={fundColor(fund)}
+                    strokeWidth={2}
+                    dot={false}
+                    activeDot={{ r: 4, strokeWidth: 0, fill: fundColor(fund) }}
+                    connectNulls
+                  />
+                ))}
               </LineChart>
             </ResponsiveContainer>
           </div>

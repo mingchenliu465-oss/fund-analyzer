@@ -77,20 +77,38 @@ export function DataFreshnessBadge({
   status,
   navDate,
   snapshotAt,
+  compact = false,
 }: {
   status: string | null | undefined;
   navDate?: string | null;
   snapshotAt?: string | null;
+  /** 窄列（如排行榜数据状态列）：徽标不换行，净值日期下沉为第二行小字，避免挤压相邻列。 */
+  compact?: boolean;
 }) {
   const meta = freshnessMeta(status);
   const snapshot = formatSnapshotAt(snapshotAt);
   return (
-    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
-      <Badge variant={meta.variant} title={meta.description}>
+    <span
+      className={
+        compact
+          ? "flex flex-col items-start gap-1"
+          : "inline-flex flex-wrap items-center gap-x-2 gap-y-1"
+      }
+    >
+      <Badge variant={meta.variant} title={meta.description} className="whitespace-nowrap">
         {meta.label}
       </Badge>
       {navDate ? (
-        <span className="text-xs text-muted-foreground">净值日期 {navDate}</span>
+        <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+          {compact ? (
+            <>
+              <span className="hidden sm:inline">净值日期 </span>
+              {navDate}
+            </>
+          ) : (
+            <>净值日期 {navDate}</>
+          )}
+        </span>
       ) : null}
       {snapshot ? (
         <span className="text-xs text-muted-foreground">
