@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from main import app
 from models.fund import FundSummary
-from services import comparison_service, fund_service
+from services import comparison_service, fund_service, overview_service
 from services.comparison_service import compare_cleaned, drawdown_episodes
 
 START = date(2024, 1, 1)
@@ -42,6 +42,29 @@ def _entry(code, frame, **overrides):
         "nav_status": None,
         **overrides,
     }
+
+
+def test_drawdown_matches_episode_when_intersection_excludes_dividend_day():
+    days = pd.bdate_range(START, periods=21).date.tolist()
+    # 第 20 天每份分红 0.25，除息后单位净值为 1.0，次日下跌 18%。
+    # 分红日被交集剔除时，在切片上重算总收益指数会把回撤算成
+    # -0.144（Δ累计/除息前单位净值），与事件表 -0.18 不一致。
+    raw = pd.DataFrame({
+        "净值日期": days,
+        "单位净值": [1.25] * 19 + [1.0, 0.82],
+        "累计净值": [1.25] * 20 + [1.07],
+    })
+    frame, _, _ = overview_service.clean_nav(raw, is_etf=False)
+    other = _flat(days[:19] + days[20:])
+    entries = [_entry("000001", frame), _entry("000002", other)]
+
+    fund = compare_cleaned(entries, "ALL", days[-1])["funds"][0]
+    metrics = fund["metrics"]
+    episode = fund["drawdown_episodes"][0]
+    assert fund["dropped_by_intersection"] == 1
+    assert metrics["max_drawdown"] == episode["max_drawdown"] == -0.18
+    assert metrics["max_drawdown_peak_date"] == episode["peak_date"] == days[18].isoformat()
+    assert metrics["max_drawdown_trough_date"] == episode["trough_date"] == days[20].isoformat()
 
 
 def test_intersection_excludes_missing_dates_inside_interval():

@@ -76,8 +76,11 @@ def _common_results(sample: pd.DataFrame, is_etf: bool | None) -> dict:
         except OverflowError:
             annualized = None
 
-    # 交集可能引入新的缺口。风险指标与样本数都要把交集日期传给原有实现。
-    risk = fund_service._metrics_from_nav(sample, "", is_etf=is_etf)
+    # 交集可能剔除分红日。沿用完整历史连乘的指数，按交集日期剔除跨缺口收益，
+    # 与 total_return / drawdown_episodes 同一序列同一口径。
+    risk = fund_service._metrics_from_nav(
+        sample, "", is_etf=is_etf, use_precomputed_index=True
+    )
     return {
         "metrics": {
             "total_return": round(ratio - 1, 4),
@@ -88,7 +91,7 @@ def _common_results(sample: pd.DataFrame, is_etf: bool | None) -> dict:
             # 无回撤时为 None；前端展开卡只展示，不从回撤事件反推。
             "max_drawdown_peak_date": risk.max_drawdown_peak_date,
             "max_drawdown_trough_date": risk.max_drawdown_trough_date,
-            "volatility_sample_count": len(fund_service.daily_returns(index, dates)),
+            "volatility_sample_count": risk.daily_return_samples,
         },
         "drawdown_episodes": drawdown_episodes(days, values),
         "series": [

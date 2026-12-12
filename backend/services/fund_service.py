@@ -1694,7 +1694,11 @@ def _evidence_date(dates: Any, index: int | None) -> str | None:
 
 
 def _metrics_from_nav(
-    nav_df: pd.DataFrame, ftype: str, is_etf: bool | None = None
+    nav_df: pd.DataFrame,
+    ftype: str,
+    is_etf: bool | None = None,
+    *,
+    use_precomputed_index: bool = False,
 ) -> FundMetrics:
     """基于净值序列计算风险指标。
 
@@ -1715,7 +1719,14 @@ def _metrics_from_nav(
     if len(nav_df) < 3:
         raise ValueError("净值数据不足，无法计算风险指标")
 
-    basis = total_return_series(nav_df, is_etf=is_etf).astype(float)
+    # use_precomputed_index：调用方已在完整历史上连乘好总收益指数
+    # （如共同区间交集样本）。在切片上重算会因分红日被剔除而与
+    # 预计算序列分叉，风险指标必须与收益/回撤事件用同一序列。
+    basis = (
+        nav_df["总收益指数"]
+        if use_precomputed_index
+        else total_return_series(nav_df, is_etf=is_etf)
+    ).astype(float)
     nav = basis.values
     if not all(math.isfinite(value) and value > 0 for value in nav):
         raise ValueError("累计净值包含非正或非有限值，无法计算风险指标")
