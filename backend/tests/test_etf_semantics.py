@@ -85,11 +85,11 @@ def test_etf_identity_comes_from_registry_not_code_prefix():
         assert fund_service._is_etf_code("162411") is False
 
 
-def test_etf_identity_is_false_when_registry_is_unavailable():
-    """名录不可用时保守返回 False，绝不退回前缀猜测。"""
+def test_etf_identity_is_unknown_when_registry_is_unavailable():
+    """名录不可用时返回 None 表示身份未知，绝不退回前缀猜测。"""
     with patch.object(fund_service, "_etf_registry", return_value={}):
-        assert fund_service._is_etf_code(ETF_CODE) is False
-        assert fund_service._is_etf_code(LOF_CODE) is False
+        assert fund_service._is_etf_code(ETF_CODE) is None
+        assert fund_service._is_etf_code(LOF_CODE) is None
 
 
 def test_etf_registry_parses_date_prefixed_columns_and_separates_concepts():

@@ -132,10 +132,20 @@ class AkshareMarketDataProvider:
                 )
             else:
                 code, separator, suffix = ticker.partition(".")
-                if not separator or suffix not in {"SH", "SZ"} or not fund_service._is_etf_code(code):
+                valid_ticker = (
+                    separator == "." and suffix in {"SH", "SZ"}
+                    and len(code) == 6 and code.isascii() and code.isdigit()
+                )
+                is_etf = fund_service._is_etf_code(code) if valid_ticker else False
+                if is_etf is False:
                     return PriceHistory(
                         ticker, self.name, source, "unsupported",
                         note="该代码不在已验证的指数或 ETF 名录中，未猜测证券身份。",
+                    )
+                if is_etf is None:
+                    return PriceHistory(
+                        ticker, self.name, source, "unavailable",
+                        note="ETF 名录暂时不可用，无法确认该代码的 ETF 身份，未猜测证券身份。",
                     )
                 source = "ETF 二级市场行情（经 akshare 获取）"
                 days = max(365, (date.today() - start).days + 30)

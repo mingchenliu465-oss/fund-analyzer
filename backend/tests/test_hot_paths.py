@@ -194,7 +194,7 @@ def test_empty_registry_is_never_silently_mistaken_for_a_real_one():
     这是本 bug 的失败模式：超时 -> 空名录 -> 真实 ETF 被判为非 ETF。
     """
     with patch.object(fund_service, "_etf_registry", return_value={}):
-        assert fund_service._is_etf_code("510300") is False  # 保守降级（已文档化）
+        assert fund_service._is_etf_code("510300") is None  # 名录未就绪，身份未知
 
     with patch.object(fund_service, "_etf_registry", return_value={
         "510300": {"name": "沪深300ETF华泰", "type": "指数型-股票", "nav_date": "2026-09-18"}

@@ -98,6 +98,33 @@ def _get_last_good(key: str) -> Any | None:
     return entry[0] if entry else None
 
 
+def _clean_lookup_key(value: Any) -> str:
+    return str(value).strip() if pd.notna(value) else ""
+
+
+def _get_cached_mapping(key: str) -> dict[str, Any] | None:
+    """None 表示可以请求上游，空字典表示退避中且没有可用快照。"""
+    cached = _get_cache(key)
+    if cached:
+        return cached
+    if _get_cache(f"{key}:empty_backoff") is not None:
+        return _get_last_good(key) or {}
+    return None
+
+
+def _cache_mapping_result(
+    key: str, result: dict[str, Any], ttl: int = _DEFAULT_TTL_SECONDS,
+) -> dict[str, Any]:
+    marker = f"{key}:empty_backoff"
+    if not result:
+        _set_cache(marker, True, ttl=_EMPTY_RESULT_TTL)
+        return _get_last_good(key) or {}
+    _set_cache(key, result, ttl=ttl)
+    _set_last_good(key, result)
+    _CACHE.pop(marker, None)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 持久化快照（可选层，见 services/snapshot_store.py）：成功抓到的数据在
 # 后台线程里再存一份到外部 Postgres，进程重启后由 restore 灌回 last-good。
@@ -482,15 +509,17 @@ def _build_enrichment_lookup() -> dict[str, dict[str, float | None]]:
     缓存 60 分钟，因为排行榜数据每天只更新一次。
     """
     cache_key = "enrichment_lookup"
-    cached = _get_cache(cache_key)
+    cached = _get_cached_mapping(cache_key)
     if cached is not None:
         return cached
 
     lookup: dict[str, dict[str, Any]] = {}
     try:
         df = _call_akshare(_open_rank_frame, timeout=30)
+        if df is None or df.empty or "基金代码" not in df.columns:
+            raise ValueError("open rank frame returned no usable rows")
         for _, row in df.iterrows():
-            code = str(row.get("基金代码", "")).strip()
+            code = _clean_lookup_key(row.get("基金代码", ""))
             if not code:
                 continue
             nav = _optional_nav(row.get("单位净值"))
@@ -507,12 +536,13 @@ def _build_enrichment_lookup() -> dict[str, dict[str, float | None]]:
                 "nav_date": observed.isoformat() if observed else None,
                 "nav_status": nav_data_status(observed),
             }
-        _set_cache(cache_key, lookup, ttl=3600)  # 1 小时
+        if not lookup:
+            raise ValueError("open rank frame returned no usable fund codes")
         logger.info("Enrichment lookup built: %d funds", len(lookup))
     except Exception as exc:
         logger.warning("Failed to build enrichment lookup: %s", exc)
-        _set_cache(cache_key, {}, ttl=600)  # 失败时缓存空结果 10 分钟
-    return lookup
+        lookup = {}
+    return _cache_mapping_result(cache_key, lookup, ttl=3600)
 
 
 def _load_fund_list() -> list[FundSummary]:
@@ -636,7 +666,6 @@ def _simplify_type(raw: str) -> str:
 # -----------------------------------------------------------------------------
 
 _ETF_REGISTRY_TTL = 86400  # 场内 ETF 名录一天变一次
-_ETF_REGISTRY_EMPTY_TTL = 600  # 取不到名录时短缓存，避免每次请求都打穿数据源
 _ETF_NAV_COLUMN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(单位净值|累计净值)$")
 
 
@@ -677,7 +706,7 @@ def _etf_registry() -> dict[str, dict[str, Any]]:
     折溢价（510300 实测 市价 4.5820 / 单位净值 4.5793 / 折价率 -0.06%）。
     """
     cache_key = "etf_registry"
-    cached = _get_cache(cache_key)
+    cached = _get_cached_mapping(cache_key)
     if cached is not None:
         return cached
 
@@ -699,7 +728,7 @@ def _etf_registry() -> dict[str, dict[str, Any]]:
         cumulative_col = dated[latest_date].get("累计净值")
 
         for _, row in df.iterrows():
-            code = str(row.get("基金代码", "")).strip()
+            code = _clean_lookup_key(row.get("基金代码", ""))
             if not code:
                 continue
             registry[code] = {
@@ -713,24 +742,24 @@ def _etf_registry() -> dict[str, dict[str, Any]]:
                 # 用 _optional_float 会静默变成 None，把真实的折溢价信息丢掉。
                 "discount_rate": _optional_percent(row.get("折价率")),
             }
-        _set_cache(cache_key, registry, _ETF_REGISTRY_TTL)
+        if not registry:
+            raise ValueError("fund_etf_fund_daily_em returned no usable fund codes")
         logger.info("ETF registry loaded: %d funds @ %s", len(registry), latest_date)
     except Exception as exc:
         logger.warning("ETF registry unavailable: %s", exc)
-        _set_cache(cache_key, {}, _ETF_REGISTRY_EMPTY_TTL)
-    return registry
+        registry = {}
+    return _cache_mapping_result(cache_key, registry, ttl=_ETF_REGISTRY_TTL)
 
 
-def _is_etf_code(code: str) -> bool:
+def _is_etf_code(code: str) -> bool | None:
     """按**真实场内 ETF 名录**判定，不用代码前缀猜测。
 
-    名录不可用时返回 False（保守），不猜。此时 ETF 会走场外净值路径：实测
-    `fund_open_fund_info_em` 对 ETF 同样返回真实净值（510300 与
-    `fund_etf_fund_info_em` 的序列逐行一致），所以净值/收益仍然正确；受影响的
-    只有 K 线（无 OHLC 时返回空列表，前端显示"暂不可用"），属于诚实的降级，
-    好过用前缀猜出一个 LOF 的市场价冒充基金净值。
+    名录（含上次成功快照）非空时，命中返回 True，未命中返回 False。
+    名录不可用且没有成功快照时返回 None，表示身份未知。None 在布尔上下文
+    中为假，调用方可走场外净值等保守降级路径，但不得据此断言该基金不是 ETF。
     """
-    return str(code).strip() in _etf_registry()
+    registry = _etf_registry()
+    return str(code).strip() in registry if registry else None
 
 
 # 年化波动率 → 风险等级。
@@ -1087,7 +1116,7 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
     失败时回退到雪球 fund_individual_basic_info_xq。
     """
     cache_key = f"basic:{code}"
-    cached = _get_cache(cache_key)
+    cached = _get_cached_mapping(cache_key)
     if cached is not None:
         return cached
 
@@ -1096,29 +1125,28 @@ def _fetch_basic_info(code: str) -> dict[str, str]:
     # 方案1: 东方财富数据源（列名更规范，无中文编码问题）
     try:
         df = _call_akshare(ak.fund_individual_info_em, symbol=code, timeout=5)
-        if not df.empty:
+        if df is not None and not df.empty:
             for _, row in df.iterrows():
-                key = str(row.get("item", row.iloc[0])).strip()
-                val = str(row.get("value", row.iloc[1])).strip()
-                info[key] = val
-            if info:
-                _set_cache(cache_key, info)
-                return info
+                key = _clean_lookup_key(row.get("item", row.iloc[0]))
+                if key:
+                    info[key] = str(row.get("value", row.iloc[1])).strip()
     except Exception:
-        pass
+        info = {}
+    if info:
+        return _cache_mapping_result(cache_key, info)
 
     # 方案2: 雪球数据源（备用）
     try:
         df = _call_akshare(ak.fund_individual_basic_info_xq, symbol=code, timeout=5)
-        for _, row in df.iterrows():
-            k = str(row.get("item", "")).strip()
-            v = str(row.get("value", "")).strip()
-            info[k] = v
+        if df is not None:
+            for _, row in df.iterrows():
+                key = _clean_lookup_key(row.get("item", ""))
+                if key:
+                    info[key] = str(row.get("value", "")).strip()
     except Exception:
-        pass
+        info = {}
 
-    _set_cache(cache_key, info)
-    return info
+    return _cache_mapping_result(cache_key, info)
 
 
 def _parse_size(size_str: str) -> str:

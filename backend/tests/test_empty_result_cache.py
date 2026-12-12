@@ -205,3 +205,113 @@ def test_recompute_groups_dates_and_only_copies_changed_items(nav_status):
     assert result[1] is correct
     assert old.nav_status == missing.nav_status == "fresh"
     assert fs._recompute_nav_status(result) is result
+
+
+# 在 autouse fixture 替换函数前保留真实实现。
+_real_build_enrichment_lookup = fs._build_enrichment_lookup
+_real_etf_registry = fs._etf_registry
+
+
+def _assert_mapping_backoff(fetch, key, upstream, calls, previous=None):
+    for _ in range(2):
+        result = fetch()
+        if previous is None:
+            assert result == {}
+        else:
+            assert result is previous
+        assert fs._get_last_good(key) is previous
+        assert key not in fs._CACHE
+        _assert_short(f"{key}:empty_backoff")
+        assert upstream.call_count == calls
+
+
+def _retry_after_backoff(fetch, key, ttl):
+    marker = f"{key}:empty_backoff"
+    fs._CACHE[marker] = (True, time.time() - 1)
+    recovered = fetch()
+    assert recovered
+    assert fs._get_last_good(key) is recovered
+    assert marker not in fs._CACHE
+    assert ttl - 5 < fs._CACHE[key][1] - time.time() <= ttl
+    assert fetch() is recovered
+    return recovered
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    RuntimeError("offline"),
+    pd.DataFrame(),
+    pd.DataFrame([{"单位净值": 1.2345}]),
+    pd.DataFrame({"基金代码": [" ", None, pd.NA]}),
+])
+def test_enrichment_lookup_backs_off_and_recovers(bad, upstream, nav_status):
+    key = "enrichment_lookup"
+    fetch = _real_build_enrichment_lookup
+    good = pd.DataFrame([{
+        "基金代码": CODE, "单位净值": 1.2345, "日增长率": 0.5, "近1年": 10.0, "日期": OLD_DATE,
+    }])
+    upstream.side_effect = [bad, good, RuntimeError("offline")]
+
+    _assert_mapping_backoff(fetch, key, upstream, 1)
+    recovered = _retry_after_backoff(fetch, key, 3600)
+    assert recovered[CODE]["nav"] == pytest.approx(1.2345)
+    assert upstream.call_count == 2
+
+    del fs._CACHE[key]
+    _assert_mapping_backoff(fetch, key, upstream, 3, recovered)
+
+
+@pytest.mark.parametrize("bad", [
+    RuntimeError("offline"),
+    pd.DataFrame(),
+    pd.DataFrame([{"基金代码": "510300"}]),
+    pd.DataFrame([{"基金代码": None, f"{OLD_DATE}-单位净值": "4.5793"}]),
+])
+def test_etf_registry_backs_off_and_recovers(bad, upstream, monkeypatch):
+    monkeypatch.setattr(fs, "_etf_registry", _real_etf_registry)
+    key = "etf_registry"
+    fetch = fs._etf_registry
+    good = pd.DataFrame([{"基金代码": "510300", f"{OLD_DATE}-单位净值": "4.5793"}])
+    upstream.side_effect = [bad, good, RuntimeError("offline")]
+
+    _assert_mapping_backoff(fetch, key, upstream, 1)
+    assert fs._is_etf_code("510300") is None
+    assert upstream.call_count == 1
+    recovered = _retry_after_backoff(fetch, key, fs._ETF_REGISTRY_TTL)
+    assert fs._is_etf_code("510300") is True
+    assert fs._is_etf_code(CODE) is False
+    assert upstream.call_count == 2
+
+    del fs._CACHE[key]
+    _assert_mapping_backoff(fetch, key, upstream, 3, recovered)
+    assert fs._is_etf_code("510300") is True
+    assert upstream.call_count == 3
+
+
+@pytest.mark.parametrize("failures", [
+    [RuntimeError("offline"), RuntimeError("offline")],
+    [pd.DataFrame(), pd.DataFrame()],
+    [pd.DataFrame([{"item": " ", "value": "甲"}]), pd.DataFrame([{"item": None, "value": "乙"}])],
+])
+@pytest.mark.parametrize("use_backup", [False, True])
+def test_basic_info_backs_off_and_recovers(failures, use_backup, upstream, monkeypatch):
+    monkeypatch.setattr(fs.ak, "fund_individual_info_em", Mock(), raising=False)
+    monkeypatch.setattr(fs.ak, "fund_individual_basic_info_xq", Mock(), raising=False)
+    key = f"basic:{CODE}"
+    fetch = partial(fs._fetch_basic_info, CODE)
+    good = pd.DataFrame([
+        {"item": " ", "value": "忽略"},
+        {"item": "基金经理", "value": "张三"},
+    ])
+    retry = [pd.DataFrame(), good] if use_backup else [good]
+    upstream.side_effect = [*failures, *retry, *failures]
+
+    _assert_mapping_backoff(fetch, key, upstream, 2)
+    assert upstream.call_args_list[0].args[0] is fs.ak.fund_individual_info_em
+    assert upstream.call_args_list[1].args[0] is fs.ak.fund_individual_basic_info_xq
+    recovered = _retry_after_backoff(fetch, key, fs._DEFAULT_TTL_SECONDS)
+    assert recovered == {"基金经理": "张三"}
+    assert upstream.call_count == 2 + len(retry)
+
+    del fs._CACHE[key]
+    _assert_mapping_backoff(fetch, key, upstream, 4 + len(retry), recovered)
