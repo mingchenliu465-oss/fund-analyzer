@@ -133,12 +133,12 @@ def statistics_audit(
     usable = frame.assign(_basis=basis)
     usable = usable[usable["_basis"].notna() & (usable["_basis"] > 0) & np.isfinite(usable["_basis"])]
     usable = usable.sort_values("净值日期").drop_duplicates("净值日期", keep="last")
-    # 周末间隔 3 天、短假 4 天；更长的间隔（长假或数据缺失）产生的
-    # 是多日累计收益，不能当作单日收益计入波动率，排除并标记断点。
-    # 代价是春节长假后首个收益也被排除——宁可少一个观测，不混口径。
-    max_gap_days = 4
+    # 跨缺口收益是多日累计，不能当作单日收益计入波动率，排除并
+    # 标记断点。缺口判定用交易日历区分长假期（合法单步，保留）
+    # 与数据缺失（剔除），日历不可用时退回间隔 >4 天保守规则。
+    max_gap_days = fund_service.MAX_DAILY_GAP_DAYS
     spacings = usable["净值日期"].dt.normalize().diff().dt.days
-    across_gap = spacings > max_gap_days
+    across_gap = fund_service.multi_day_gap_mask(usable["净值日期"])
     # 低频披露（如周频净值）时每个收益都是多日收益，按日频 sqrt(252)
     # 年化会系统性高估波动率；中位间隔明显大于 1 天时停算置信区间。
     median_spacing = float(spacings.dropna().median()) if len(spacings.dropna()) else 1.0
@@ -188,7 +188,8 @@ def statistics_audit(
     if excluded_count:
         notes.append(
             f"排除 {excluded_count} 个跨缺口收益，未计入波动率和异常标记"
-            f"（相邻有效净值间隔超过 {max_gap_days} 个自然日）。"
+            "（相邻有效净值之间缺失交易日，或日历不可用时间隔超过 "
+            f"{max_gap_days} 个自然日）。"
         )
     volatility_ci = (
         None if low_frequency else _bootstrap_volatility_ci(returns_array, upper, break_before)

@@ -134,3 +134,27 @@ def test_backtest_clean_nav_uses_total_return_index():
     nav, dropped = _clean_nav(raw, is_etf=False)
     assert dropped == 0
     assert nav.iloc[-1] / nav.iloc[0] - 1 == pytest.approx(0.10)
+
+
+def test_gap_mask_distinguishes_long_holiday_from_missing(monkeypatch):
+    """交易日历已加载时：长假期首步保留，缺交易日剔除（哪怕只隔 4 天）。"""
+    from datetime import date
+
+    # 交易日：1/30 周五，春节后 2/10 周二（间隔 11 天，无缺失）；
+    # 2/13 周五 -> 2/17 周二，但 2/16 周一是交易日且缺净值。
+    calendar = [date(2026, 1, 30), date(2026, 2, 10), date(2026, 2, 11),
+                date(2026, 2, 12), date(2026, 2, 13), date(2026, 2, 16),
+                date(2026, 2, 17)]
+    monkeypatch.setattr(
+        fs, "_get_cache",
+        lambda key: calendar if key == "trade_calendar" else None,
+    )
+    dates = pd.Series(pd.to_datetime(
+        ["2026-01-30", "2026-02-10", "2026-02-11", "2026-02-12",
+         "2026-02-13", "2026-02-17"]))
+    mask = fs.multi_day_gap_mask(dates)
+    assert list(mask) == [False, False, False, False, False, True]
+    # 无日历时退回自然日规则：11 天间隔被保守剔除，4 天保留。
+    monkeypatch.setattr(fs, "_get_cache", lambda key: None)
+    mask = fs.multi_day_gap_mask(dates)
+    assert list(mask) == [False, True, False, False, False, False]

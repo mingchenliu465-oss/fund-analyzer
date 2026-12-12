@@ -1263,6 +1263,40 @@ def total_return_series(
     return result.reindex(df.index)
 
 
+def multi_day_gap_mask(dates: pd.Series) -> pd.Series:
+    """相邻观测之间是否存在缺失的交易日（多日收益标记）。
+
+    优先用已加载的交易日历精确判断：长假期（如春节 11 天）后
+    首个收益是合法的单交易日步进，应保留；周五到下周二若周一
+    是交易日却缺净值，间隔只有 4 天也是多日收益，应剔除。
+    只用缓存中的日历（不为此触发取数）；日历未加载或日期落在
+    覆盖外时退回自然日间隔 > MAX_DAILY_GAP_DAYS 的保守规则。
+    """
+    parsed = pd.to_datetime(dates, errors="coerce")
+    gaps = parsed.diff().dt.days
+    mask = gaps > MAX_DAILY_GAP_DAYS
+    calendar = _get_cache("trade_calendar") or []
+    if not calendar or len(parsed) < 2:
+        return mask.fillna(False)
+    ordinals = [day.toordinal() for day in calendar]
+    result = mask.copy()
+    values = list(parsed)
+    for position in range(1, len(values)):
+        previous, current = values[position - 1], values[position]
+        if pd.isna(previous) or pd.isna(current):
+            continue
+        previous_day, current_day = previous.date(), current.date()
+        if previous_day < calendar[0] or current_day > calendar[-1]:
+            continue  # 覆盖外：保留自然日保守规则
+        # (previous, current) 之间缺失的交易日个数。
+        missing = (
+            bisect.bisect_left(ordinals, current_day.toordinal())
+            - bisect.bisect_right(ordinals, previous_day.toordinal())
+        )
+        result.iloc[position] = missing > 0
+    return result.fillna(False)
+
+
 def daily_returns(
     basis: pd.Series, dates: pd.Series | pd.DatetimeIndex | None = None
 ) -> pd.Series:
@@ -1272,15 +1306,14 @@ def daily_returns(
     其收益是多日累计，当单日样本按 √252 年化会虚增波动率。
     样本：每日恒 +1%、中间缺 5 个交易日合并为一步 +5.1%，
     不剔除时年化波动率算出 19.5%（真实为 0）。
-    间隔 > MAX_DAILY_GAP_DAYS 个自然日的收益剔除；无日期信息
-    时无法判断缺口，按相邻观测处理（调用方应尽量传日期）。
+    缺口判定见 multi_day_gap_mask（交易日历区分长假期与缺失）；
+    无日期信息时无法判断缺口，按相邻观测处理。
     """
     values = pd.to_numeric(basis, errors="coerce").astype(float)
     returns = values.pct_change(fill_method=None)
     if dates is not None:
-        parsed = pd.to_datetime(pd.Series(list(dates), index=values.index), errors="coerce")
-        gaps = parsed.diff().dt.days
-        returns = returns.mask(gaps > MAX_DAILY_GAP_DAYS)
+        parsed = pd.Series(list(dates), index=values.index)
+        returns = returns.mask(multi_day_gap_mask(parsed))
     return returns.dropna()
 
 
