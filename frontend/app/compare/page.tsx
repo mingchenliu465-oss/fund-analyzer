@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { motion } from "framer-motion";
-import { Plus, Search, X, TrendingDown, TrendingUp, BarChart3 } from "lucide-react";
+import { Plus, Search, X, Download, BarChart3 } from "lucide-react";
 import Link from "next/link";
 import {
   CartesianGrid,
@@ -155,12 +155,80 @@ export default function ComparePage() {
     });
   }, [funds]);
 
-  const metrics = [
-    { key: "oneYearReturn" as const, label: "近一年收益", format: (v: number) => formatPercent(v) },
-    { key: "maxDrawdown" as const, label: "最大回撤", format: (v: number) => formatPercent(v) },
-    { key: "sharpe" as const, label: "夏普比率", format: (v: number) => v.toFixed(2) },
-    { key: "volatility" as const, label: "波动率", format: (v: number) => formatPercent(v) },
+  const metricRow = (
+    label: string,
+    getValue: (detail: FundDetail) => string | number | null | undefined,
+    format?: (value: number) => string,
+    signed = false
+  ) => ({
+    label,
+    cells: funds.map((fund) => {
+      const value = fund.detail ? getValue(fund.detail) : null;
+      const available =
+        typeof value === "number"
+          ? Number.isFinite(value)
+          : typeof value === "string" && value.trim() !== "";
+      return {
+        text: available
+          ? typeof value === "number"
+            ? (format ? format(value) : String(value))
+            : String(value)
+          : "",
+        className:
+          available && signed && typeof value === "number"
+            ? value > 0
+              ? "text-positive"
+              : value < 0
+                ? "text-negative"
+                : ""
+            : "",
+      };
+    }),
+  });
+
+  const comparisonRows = [
+    metricRow("类型", (d) => d.type),
+    metricRow("净值", (d) => d.nav, (v) => v.toFixed(4)),
+    metricRow("净值日期", (d) => d.navDate),
+    metricRow("数据状态", (d) =>
+      d.navStatus === "stale" ? "stale（快照）" : d.navStatus
+    ),
+    metricRow("日收益", (d) => d.returns?.daily, formatPercent, true),
+    metricRow("周收益", (d) => d.returns?.weekly, formatPercent, true),
+    metricRow("月收益", (d) => d.returns?.monthly, formatPercent, true),
+    metricRow("年收益", (d) => d.returns?.yearly, formatPercent, true),
+    metricRow("最大回撤", (d) => d.metrics?.maxDrawdown, formatPercent, true),
+    metricRow("波动率", (d) => d.metrics?.volatility, formatPercent),
+    metricRow("夏普比率", (d) => d.metrics?.sharpe, (v) => v.toFixed(2)),
+    metricRow("风险等级", (d) => d.riskLevel),
+    metricRow("规模", (d) => d.size),
   ];
+
+  const exportCsv = () => {
+    const rows = [
+      ["基金代码", ...funds.map((fund) => fund.code)],
+      ["基金名称", ...funds.map((fund) => fund.detail?.name?.trim() || "")],
+      ...comparisonRows.map((row) => [row.label, ...row.cells.map((cell) => cell.text)]),
+    ];
+    const csv = rows
+      .map((row) => row.map((value) => `"${value.replace(/"/g, '""')}"`).join(","))
+      .join("\r\n");
+    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const now = new Date();
+    const date = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+    ].join("-");
+    link.href = url;
+    link.download = `基金对比-${date}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -304,114 +372,50 @@ export default function ComparePage() {
           transition={{ duration: 0.6, delay: 0.2, ease: [0.23, 1, 0.32, 1] }}
           className="rounded-2xl border border-border bg-background p-2"
         >
+          <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <h3 className="text-base font-semibold tracking-tight">指标对比</h3>
+            <Button onClick={exportCsv} variant="outline" size="sm" className="rounded-lg">
+              <Download className="mr-2 h-4 w-4" />
+              导出 CSV
+            </Button>
+          </div>
+          <p className="px-4 pb-3 text-xs text-muted-foreground">
+            各基金的指标口径与数据日期可能不同，不可直接排名；stale 表示快照数据，缺失指标显示「不可用」，导出时留空。
+          </p>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
+              <caption className="sr-only">基金指标对比，行是指标，列是基金</caption>
               <thead>
                 <tr className="border-b border-border text-left text-muted-foreground">
-                  <th className="px-4 py-3 font-medium">基金</th>
-                  <th className="px-4 py-3 font-medium">类型</th>
-                  <th className="px-4 py-3 text-right font-medium">净值</th>
-                  <th className="px-4 py-3 text-right font-medium">日涨跌</th>
-                  {metrics.map((m) => (
-                    <th key={m.key} className="px-4 py-3 text-right font-medium">
-                      {m.label}
-                    </th>
-                  ))}
-                  <th className="px-4 py-3 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {funds.map((fund, i) => (
-                  <tr
-                    key={fund.id}
-                    className="border-b border-border last:border-0 transition-colors hover:bg-muted/40"
-                  >
-                    <td className="px-4 py-3">
+                  <th scope="col" className="whitespace-nowrap px-4 py-3 font-medium">指标</th>
+                  {funds.map((fund, i) => (
+                    <th
+                      key={fund.id}
+                      scope="col"
+                      className="min-w-[200px] px-4 py-3 align-top font-normal"
+                    >
                       <div className="flex items-center gap-3">
                         <span
                           className="h-3 w-3 rounded-full flex-shrink-0"
                           style={{ backgroundColor: COLORS[i % COLORS.length] }}
                         />
-                        <div>
-                          {fund.loading ? (
-                            <span className="text-muted-foreground">加载中…</span>
-                          ) : fund.error ? (
-                            <span className="text-negative text-xs">{fund.error}</span>
-                          ) : fund.detail ? (
-                            <>
-                              <Link
-                                href={`/fund/${fund.code}`}
-                                className="font-medium hover:text-accent"
-                              >
-                                {fund.detail.name}
-                              </Link>
-                              <div className="text-xs text-muted-foreground">{fund.code}</div>
-                            </>
+                        <div className="text-foreground">
+                          {fund.detail ? (
+                            <Link
+                              href={`/fund/${fund.code}`}
+                              className="font-medium hover:text-accent"
+                            >
+                              {fund.detail.name?.trim() || "不可用"}
+                            </Link>
                           ) : (
-                            <span className="text-muted-foreground">{fund.code}</span>
+                            <span className="font-medium">不可用</span>
                           )}
+                          <div className="text-xs text-muted-foreground">{fund.code}</div>
+                          {fund.loading && <div className="text-xs text-muted-foreground">加载中…</div>}
+                          {fund.error && <div className="text-negative text-xs">{fund.error}</div>}
                         </div>
                       </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      {fund.detail && <Badge variant="outline">{fund.detail.type}</Badge>}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums">
-                      {fund.detail?.nav?.toFixed(4) ?? "—"}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right tabular-nums font-medium ${
-                        fund.detail?.changePct == null
-                          ? "text-muted-foreground"
-                          : fund.detail.changePct >= 0
-                            ? "text-positive"
-                            : "text-negative"
-                      }`}
-                    >
-                      {fund.detail ? (
-                        fund.detail.changePct == null ? (
-                          <span className="text-muted-foreground">—</span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1">
-                            {fund.detail.changePct >= 0 ? (
-                              <TrendingUp className="h-3 w-3" />
-                            ) : (
-                              <TrendingDown className="h-3 w-3" />
-                            )}
-                            {formatPercent(fund.detail.changePct * 0.01)}
-                          </span>
-                        )
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    {metrics.map((m) => {
-                      // 后端在算不出来时返回 null（如方差为 0 的夏普、无基准的指标）。
-                      // 必须按 null 判空：旧代码只判 undefined，null 会漏进 m.format()。
-                      let value: number | null | undefined;
-                      if (fund.detail) {
-                        if (m.key === "oneYearReturn") value = fund.detail.returns.yearly;
-                        else if (m.key === "maxDrawdown") value = fund.detail.metrics.maxDrawdown;
-                        else if (m.key === "sharpe") value = fund.detail.metrics.sharpe;
-                        else if (m.key === "volatility") value = fund.detail.metrics.volatility;
-                      }
-                      return (
-                        <td
-                          key={m.key}
-                          className={`px-4 py-3 text-right tabular-nums font-medium ${
-                            value == null
-                              ? ""
-                              : value >= 0
-                                ? "text-positive"
-                                : "text-negative"
-                          }`}
-                        >
-                          {value == null ? "—" : m.format(value)}
-                        </td>
-                      );
-                    })}
-                    <td className="px-4 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1">
+                      <div className="mt-2 flex items-center justify-end gap-1">
                         {fund.detail && (
                           <Link href={`/fund/${fund.code}`}>
                             <Button variant="outline" size="sm" className="h-7 rounded-lg text-xs">
@@ -423,12 +427,40 @@ export default function ComparePage() {
                         <button
                           onClick={() => removeFund(fund.id)}
                           className="inline-flex items-center justify-center rounded-full p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-negative"
-                          aria-label="移除"
+                          aria-label={`移除 ${fund.code}`}
                         >
                           <X className="h-4 w-4" />
                         </button>
                       </div>
-                    </td>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {comparisonRows.map((row) => (
+                  <tr
+                    key={row.label}
+                    className="border-b border-border last:border-0 transition-colors hover:bg-muted/40"
+                  >
+                    <th scope="row" className="whitespace-nowrap px-4 py-3 text-left font-medium">
+                      {row.label}
+                    </th>
+                    {row.cells.map((cell, i) => (
+                      <td
+                        key={funds[i].id}
+                        className={`px-4 py-3 text-right tabular-nums font-medium ${cell.className}`}
+                      >
+                        {cell.text ? (
+                          row.label === "类型" ? (
+                            <Badge variant="outline">{cell.text}</Badge>
+                          ) : (
+                            cell.text
+                          )
+                        ) : (
+                          <span className="text-muted-foreground">不可用</span>
+                        )}
+                      </td>
+                    ))}
                   </tr>
                 ))}
               </tbody>
