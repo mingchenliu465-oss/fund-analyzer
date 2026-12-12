@@ -73,16 +73,30 @@ def _max_text_attr(items: list, attr: str) -> str | None:
     return latest
 
 
+def _parse_fetched_at(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    # 无时区登记按 UTC 处理，避免与带时区登记比较时抛错/误判。
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _latest_provenance(
-    prefix: str,
+    prefix: str, records: dict | None = None
 ) -> tuple[str | None, str | None, str | None]:
-    """从同一条最新成功登记中取基金代码、来源和时间，避免跨记录拼接。"""
+    """从同一条最新成功登记中取基金代码、来源和时间，避免跨记录拼接。
+
+    按解析后的时刻比较，不按 ISO 字符串字典序（跨时区会选错）。
+    """
     latest_code = None
     latest_source = None
     latest_at = None
+    latest_moment = None
 
-    # 抓取线程可能同时写入登记表，先复制映射再遍历。
-    for key, record in fund_service._PROVENANCE.copy().items():
+    if records is None:
+        records = fund_service._PROVENANCE.copy()
+    for key, record in records.items():
         if not isinstance(key, str) or not key.startswith(prefix):
             continue
         if not isinstance(record, dict):
@@ -92,12 +106,16 @@ def _latest_provenance(
             fetched_at = record.get("fetched_at")
             if not isinstance(fetched_at, str) or not fetched_at:
                 continue
+            moment = _parse_fetched_at(fetched_at)
+            if moment is None:
+                continue
 
-            if latest_at is None or fetched_at > latest_at:
+            if latest_moment is None or moment > latest_moment:
                 source = record.get("source")
                 latest_code = key[len(prefix):]
                 latest_source = source if isinstance(source, str) else None
                 latest_at = fetched_at
+                latest_moment = moment
         except Exception:
             # 损坏的登记不应覆盖其他有效的成功记录。
             continue
@@ -235,8 +253,9 @@ def _market_indices_status(cache: dict, now: float) -> dict:
     }
 
 
-def _nav_status(cache: dict, _now: float) -> dict:
+def _nav_status(cache: dict, now: float, provenance: dict | None = None) -> dict:
     item_count = 0
+    expired_count = 0
     empty_count = 0
     latest_date = None
 
@@ -251,12 +270,16 @@ def _nav_status(cache: dict, _now: float) -> dict:
             if entry is None:
                 continue
 
-            frame, _ = entry
+            frame, expiry = entry
             if not isinstance(frame, pd.DataFrame):
                 continue
 
             if frame.empty:
                 empty_count += 1
+                continue
+            if expiry <= now:
+                # 已过期缓存实际读取无法命中，不能报 available。
+                expired_count += 1
                 continue
 
             if "净值日期" not in frame.columns:
@@ -278,11 +301,13 @@ def _nav_status(cache: dict, _now: float) -> dict:
             # 单只基金的异常帧不应影响其余基金的统计。
             continue
 
-    _, source, last_success_at = _latest_provenance("nav:")
+    _, source, last_success_at = _latest_provenance("nav:", provenance)
     notes = []
 
+    if expired_count:
+        notes.append(f"另有 {expired_count} 只基金净值缓存已过期，下次请求将重新抓取")
     if item_count == 0:
-        notes.append("尚无净值缓存，详情或比较请求时按需抓取")
+        notes.append("尚无可用净值缓存，详情或比较请求时按需抓取")
     else:
         notes.append("净值缓存按基金分别过期，不汇总过期时刻")
         if latest_date is None:
@@ -310,8 +335,8 @@ def _nav_status(cache: dict, _now: float) -> dict:
             notes.append(f"最近一次净值取数：{code} {status}")
 
     return {
-        "status": "available" if item_count > 0 else "unavailable",
-        "is_snapshot": False,
+        "status": "available" if item_count > 0 else ("stale" if expired_count else "unavailable"),
+        "is_snapshot": item_count == 0 and expired_count > 0,
         "item_count": item_count,
         "last_success_at": last_success_at,
         "latest_observation_date": latest_date,
@@ -321,8 +346,9 @@ def _nav_status(cache: dict, _now: float) -> dict:
     }
 
 
-def _holdings_status(cache: dict, _now: float) -> dict:
+def _holdings_status(cache: dict, now: float, provenance: dict | None = None, holdings_as_of: dict | None = None) -> dict:
     item_count = 0
+    expired_count = 0
     last_good_count = 0
     sectors_count = 0
 
@@ -340,8 +366,11 @@ def _holdings_status(cache: dict, _now: float) -> dict:
             if entry is None:
                 continue
 
-            items, _ = entry
+            items, expiry = entry
             if not isinstance(items, list) or not items:
+                continue
+            if expiry <= now and not key.endswith(":last_good"):
+                expired_count += 1
                 continue
 
             if key.startswith("holdings:"):
@@ -355,7 +384,7 @@ def _holdings_status(cache: dict, _now: float) -> dict:
             # 按基金隔离损坏的缓存，保留其他基金的可用状态。
             continue
 
-    code, source, last_success_at = _latest_provenance("holdings:")
+    code, source, last_success_at = _latest_provenance("holdings:", provenance)
     notes = []
 
     if item_count > 0:
@@ -368,13 +397,16 @@ def _holdings_status(cache: dict, _now: float) -> dict:
     elif last_good_count > 0:
         status = "stale"
         notes.append(f"仅有上次成功快照，涉及 {last_good_count} 只基金")
+    elif expired_count > 0:
+        status = "stale"
+        notes.append(f"{expired_count} 只基金持仓缓存已过期，下次请求将重新抓取")
     else:
         status = "unavailable"
         notes.append("进程内尚无持仓缓存，基金详情请求时按需抓取")
 
     if code:
         # 报告期必须对应最近成功登记的基金，不能从其他基金借用。
-        report_period = fund_service._HOLDINGS_AS_OF.get(code)
+        report_period = (holdings_as_of if holdings_as_of is not None else fund_service._HOLDINGS_AS_OF).get(code)
         if isinstance(report_period, str) and report_period:
             notes.append(f"最近抓取基金的报告期：{report_period}")
 
@@ -386,11 +418,13 @@ def _holdings_status(cache: dict, _now: float) -> dict:
     if sectors_count > 0:
         notes.append(f"行业配置缓存 {sectors_count} 只基金")
 
+    only_snapshot = item_count == 0 and last_good_count > 0
     return {
         "status": status,
-        # 现有登记无法区分实时抓取和重启恢复，不能据此推断快照来源。
-        "is_snapshot": False,
-        "item_count": item_count,
+        # 仅有 last_good 时确知是快照；有普通缓存时登记无法区分
+        # 实时抓取和重启恢复，不能据此推断快照来源。
+        "is_snapshot": only_snapshot,
+        "item_count": last_good_count if only_snapshot else item_count,
         "last_success_at": last_success_at,
         "latest_observation_date": None,
         "cache_expires_at": None,
@@ -435,12 +469,20 @@ def data_status(now: float | None = None) -> dict:
 
     # 仅复制映射，避免遍历期间缓存增删引发异常，也避免复制大型净值帧。
     cache = fund_service._CACHE.copy()
+    # 登记与报告期同一次快照，避免并发刷新拼出不同版本。
+    provenance = fund_service._PROVENANCE.copy()
+    holdings_as_of = fund_service._HOLDINGS_AS_OF.copy()
     modules = []
 
     for module, label, builder in _MODULES:
         result = _unavailable_module(module, label)
         try:
-            result.update(builder(cache, now))
+            if module == "nav":
+                result.update(builder(cache, now, provenance))
+            elif module == "holdings":
+                result.update(builder(cache, now, provenance, holdings_as_of))
+            else:
+                result.update(builder(cache, now))
         except Exception as exc:
             # 单个模块异常不能拖垮整表，也不能暴露异常消息中的敏感信息。
             result = _unavailable_module(module, label)

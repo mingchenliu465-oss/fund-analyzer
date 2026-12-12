@@ -439,8 +439,10 @@ def test_nav_aggregates_frames_and_provenance(monkeypatch):
 
     assert item["status"] == "available"
     assert item["is_snapshot"] is False
-    assert item["item_count"] == 2
-    assert item["latest_observation_date"] == "2026-12-11"
+    # nav:000001 缓存已过期，不计入可用数与观测日期。
+    assert item["item_count"] == 1
+    assert item["latest_observation_date"] == "2026-12-10"
+    assert "另有 1 只基金净值缓存已过期" in item["note"]
     assert item["last_success_at"] == LATER
     assert item["source"] == "净值来源乙"
     assert item["cache_expires_at"] is None
@@ -457,7 +459,7 @@ def test_nav_without_cache():
     assert item["last_success_at"] is None
     assert item["latest_observation_date"] is None
     assert item["source"] is None
-    assert "尚无净值缓存" in item["note"]
+    assert "尚无可用净值缓存" in item["note"]
     assert "按需抓取" in item["note"]
     assert "unknown" not in item["note"]
 
@@ -581,8 +583,8 @@ def test_holdings_last_good_only():
     item = _module("holdings")
 
     assert item["status"] == "stale"
-    assert item["is_snapshot"] is False
-    assert item["item_count"] == 0
+    assert item["is_snapshot"] is True  # 仅有 last_good，确知是快照
+    assert item["item_count"] == 1  # 快照涉及的基金数
     assert item["last_success_at"] is None
     assert item["latest_observation_date"] is None
     assert item["cache_expires_at"] is None
@@ -779,3 +781,38 @@ def test_module_exception_is_isolated(monkeypatch):
     assert "异常详情不应出现在接口响应中" not in json.dumps(
         result, ensure_ascii=False
     )
+
+
+def _module_by_name(result, name):
+    return next(m for m in result["modules"] if m["module"] == name)
+
+
+def test_expired_nav_and_holdings_cache_not_available():
+    frame = pd.DataFrame({"净值日期": pd.to_datetime(["2026-12-11"]), "累计净值": [1.0]})
+    fund_service._CACHE["nav:000001"] = (frame, NOW - 1)
+    fund_service._CACHE["holdings:000001"] = ([{"code": "x"}], NOW - 1)
+    result = data_status_service.data_status(now=NOW)
+    nav = _module_by_name(result, "nav")
+    assert nav["status"] == "stale" and nav["item_count"] == 0
+    assert "已过期" in nav["note"]
+    holdings = _module_by_name(result, "holdings")
+    assert holdings["status"] == "stale" and holdings["item_count"] == 0
+
+
+def test_holdings_only_last_good_is_snapshot_with_count():
+    fund_service._CACHE["holdings:000001:last_good"] = ([{"code": "x"}], NOW + 3600)
+    holdings = _module_by_name(data_status_service.data_status(now=NOW), "holdings")
+    assert holdings["status"] == "stale"
+    assert holdings["is_snapshot"] is True
+    assert holdings["item_count"] == 1
+
+
+def test_latest_provenance_compares_moments_across_timezones():
+    fund_service._PROVENANCE["nav:000001"] = {
+        "source": "A", "fetched_at": "2026-11-23T12:00:00+08:00",
+    }
+    fund_service._PROVENANCE["nav:000002"] = {
+        "source": "B", "fetched_at": "2026-11-23T06:00:00+00:00",
+    }
+    code, source, _ = data_status_service._latest_provenance("nav:")
+    assert (code, source) == ("000002", "B")  # B 实际晚 2 小时
