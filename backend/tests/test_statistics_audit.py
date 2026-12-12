@@ -4,9 +4,19 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from models.market import NavPeriod
-from services import analysis_service
+from services import analysis_service, fund_service
+
+
+@pytest.fixture(autouse=True)
+def _no_cached_trade_calendar():
+    """缺口判定会读缓存交易日历；合成工作日序列与真实假期不对齐，
+    测试须与缓存状态无关（日历路径由 test_total_return_caliber 覆盖）。"""
+    fund_service._CACHE.pop("trade_calendar", None)
+    yield
+    fund_service._CACHE.pop("trade_calendar", None)
 
 
 def _nav_frame(cumulative: list[float], unit: list[float] | None = None) -> pd.DataFrame:
