@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -28,7 +30,10 @@ def test_fund_detail_returns_404_for_unknown_fund(client, monkeypatch):
     known_fund = FundSummary(
         code="000001", name="测试基金", company="测试基金公司", type="股票型", size="-"
     )
-    monkeypatch.setattr(fund_service, "_load_fund_list", lambda: [known_fund])
+    monkeypatch.setattr(
+        fund_service, "_load_fund_list",
+        lambda: fund_service.FundRoster([known_fund], "live", time.time()),
+    )
 
     response = client.get("/api/funds/999999")
 

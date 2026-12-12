@@ -8,6 +8,7 @@
 """
 
 import re
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -59,8 +60,9 @@ def test_load_fund_list_returns_empty_when_source_fails(tmp_path):
 
 def test_get_by_code_does_not_invent_unknown_fund():
     """基金不在真实列表中时必须报错，不得编造名称/类型/净值。"""
-    with patch.object(fund_service, "_load_fund_list", return_value=[stub_fund()]):
-        with pytest.raises(ValueError):
+    roster = fund_service.FundRoster([stub_fund()], "live", time.time())
+    with patch.object(fund_service, "_load_fund_list", return_value=roster):
+        with pytest.raises(fund_service.FundNotFoundError):
             fund_service.get_by_code("999999")
 
 
@@ -120,7 +122,8 @@ def test_analysis_api_returns_503_when_fund_list_unavailable():
 def test_analysis_api_returns_404_for_unknown_fund():
     app = FastAPI()
     app.include_router(analysis.router, prefix="/api")
-    with patch.object(fund_service, "list_all", return_value=[stub_fund()]):
+    roster = fund_service.FundRoster([stub_fund()], "live", time.time())
+    with patch.object(fund_service, "list_all", return_value=roster):
         with TestClient(app) as client:
             response = client.get("/api/analysis/peers/999999")
     assert response.status_code == 404

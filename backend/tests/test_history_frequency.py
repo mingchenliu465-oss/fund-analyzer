@@ -4,6 +4,7 @@
 条目 7 可行性报告第 2 节一致（6 个月=126、12 个月=252 个交易日）。
 """
 
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -235,7 +236,9 @@ def test_dirty_rows_dropped_and_counted():
 def client(monkeypatch):
     monkeypatch.setattr(
         fund_service, "list_all",
-        lambda: [SimpleNamespace(code="161725", name="测试基金")],
+        lambda: fund_service.FundRoster(
+            [SimpleNamespace(code="161725", name="测试基金")], "live", time.time()
+        ),
     )
     monkeypatch.setattr(
         fund_service, "nav_history",

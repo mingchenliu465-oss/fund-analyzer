@@ -6,6 +6,7 @@
 累计净值口径不满足时把引擎的 ValueError 原样转成 422。
 """
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -44,7 +45,8 @@ def client(monkeypatch):
 
 
 def _mock_funds(monkeypatch, funds):
-    monkeypatch.setattr(backtest_api.fund_service, "list_all", lambda: funds)
+    roster = backtest_api.fund_service.FundRoster(funds, "live", time.time())
+    monkeypatch.setattr(backtest_api.fund_service, "list_all", lambda: roster)
 
 
 def _mock_nav(monkeypatch, frame):

@@ -80,6 +80,12 @@ def _ensure_exists(code: str) -> None:
             detail="基金列表数据暂时不可用，请稍后重试",
         )
     if not any(f.code == code for f in funds):
+        if not fund_service.roster_miss_proves_not_found(funds):
+            # 旧名录未命中不证明不存在（可能为名录之后新增的基金）。
+            raise HTTPException(
+                status_code=503,
+                detail="基金名录为旧快照，无法确认该基金是否存在，请稍后重试",
+            )
         raise HTTPException(status_code=404, detail=f"Fund {code} not found")
 
 

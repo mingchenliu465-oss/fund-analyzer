@@ -32,6 +32,46 @@ class FundListUnavailableError(RuntimeError):
     """基金列表不可用，无法判断基金是否存在。"""
 
 
+class FundNotFoundError(ValueError):
+    """已确认基金不存在：仅当名录足够新且未命中时才允许抛出。
+
+    继承 ValueError 是为兼容既有按 ValueError 捕获的调用方；API 层
+    必须先于 ValueError 捕获本类并映射 404，其余 ValueError（净值
+    不足/无效等数据问题）一律 503，不得再靠消息文本猜 404。
+    """
+
+
+class FundRoster(list):
+    """基金名录列表，携带出处与抓取时间（epoch 秒）。
+
+    source: "live"（本次上游拉取）/ "disk"（落盘旧快照）/ "empty"。
+    出处随列表本身传递，不用模块级全局量，避免并发/测试间串味。
+    """
+
+    def __init__(self, items=(), source: str = "empty", as_of: float | None = None):
+        super().__init__(items)
+        self.source = source
+        self.as_of = as_of
+
+
+def roster_miss_proves_not_found(
+    roster: list[FundSummary], now: float | None = None
+) -> bool:
+    """名录未命中能否证明基金不存在。
+
+    旧名录（落盘快照保存已久、或 live 名录已超过列表 TTL）缺少后来
+    新增的基金，未命中只能说明"旧名录里没有"，不能断言不存在。
+    出处未知（普通列表，含切片/复制时丢失标记的旧名录）、年龄未知
+    或时间戳在未来（时钟回拨/缓存异常）一律 fail-closed：不能证明。
+    """
+    if not roster or not isinstance(roster, FundRoster):
+        return False
+    if roster.source not in ("live", "disk") or roster.as_of is None:
+        return False
+    age = (time.time() if now is None else now) - roster.as_of
+    return 0 <= age <= _LIST_TTL_SECONDS
+
+
 def _optional_float(value: Any) -> float | None:
     """Convert a source value without turning missing data into zero."""
     from math import isfinite
@@ -243,8 +283,13 @@ def _write_fund_list_disk_cache(funds: list[FundSummary]) -> None:
         logger.warning("Failed to write fund list disk cache: %s", exc)
 
 
-def _read_fund_list_disk_cache() -> list[FundSummary]:
-    """读回落盘的旧基金列表；文件不存在/损坏/为空时返回空列表。"""
+def _read_fund_list_disk_cache() -> FundRoster:
+    """读回落盘的旧基金列表；文件不存在/损坏/为空时返回空名录。
+
+    返回值带 source="disk" 与 saved_at：调用方据此判断这份旧名录
+    还能不能证明"某基金不存在"（见 roster_miss_proves_not_found）。
+    saved_at 缺失/不可解析时 as_of=None，即年龄未知、不可证明。
+    """
     try:
         raw = _FUND_LIST_DISK_CACHE_PATH.read_text(encoding="utf-8")
         payload = json.loads(raw)
@@ -252,14 +297,20 @@ def _read_fund_list_disk_cache() -> list[FundSummary]:
         funds = [FundSummary(**item) for item in items]
     except Exception as exc:  # noqa: BLE001 - 读不回就当没有这层缓存
         logger.warning("Failed to read fund list disk cache: %s", exc)
-        return []
-    if funds:
-        logger.warning(
-            "Using fund list DISK cache saved at %s (%d funds): live source unavailable",
-            payload.get("saved_at"),
-            len(funds),
-        )
-    return funds
+        return FundRoster()
+    if not funds:
+        return FundRoster()
+    saved_at = payload.get("saved_at")
+    logger.warning(
+        "Using fund list DISK cache saved at %s (%d funds): live source unavailable",
+        saved_at,
+        len(funds),
+    )
+    try:
+        as_of = datetime.fromisoformat(str(saved_at)).timestamp()
+    except (TypeError, ValueError):
+        as_of = None
+    return FundRoster(funds, source="disk", as_of=as_of)
 
 
 # -----------------------------------------------------------------------------
@@ -484,7 +535,12 @@ def _recompute_nav_status(items: list[FundSummary]) -> list[FundSummary]:
             status = statuses[observed]
         if item.nav_status != status:
             if result is items:
-                result = items.copy()
+                # 拷贝时保留名录出处，否则旧名录会被误当权威名录。
+                result = (
+                    FundRoster(items, source=items.source, as_of=items.as_of)
+                    if isinstance(items, FundRoster)
+                    else items.copy()
+                )
             result[index] = item.model_copy(update={"nav_status": status})
     return result
 
@@ -624,6 +680,7 @@ def _load_raw_fund_list() -> list[FundSummary]:
                 )
             if not funds:
                 raise ValueError("fund_name_em yielded no funds after parsing")
+            funds = FundRoster(funds, source="live", as_of=time.time())
             _set_cache("fund_list", funds, _LIST_TTL_SECONDS)
             _write_fund_list_disk_cache(funds)
             enriched_count = sum(1 for f in funds if f.nav is not None and f.nav > 0)
@@ -1727,8 +1784,13 @@ def get_by_code(code: str) -> FundDetail:
     summary = next((f for f in funds if f.code == upper), None)
 
     if summary is None:
-        # 绝不编造名称/类型/公司/净值来凑出一个详情页。
-        raise ValueError(f"未找到基金 {upper}")
+        # 绝不编造名称/类型/公司/净值来凑出一个详情页。旧名录未命中
+        # 不证明不存在（可能只是名录之后新增的基金），只能报不可用。
+        if roster_miss_proves_not_found(funds):
+            raise FundNotFoundError(f"未找到基金 {upper}")
+        raise FundListUnavailableError(
+            f"基金名录为旧快照，无法确认基金 {upper} 是否存在，请稍后重试"
+        )
 
     name = summary.name
     ftype = summary.type

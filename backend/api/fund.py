@@ -1,5 +1,3 @@
-import re
-
 from fastapi import APIRouter, HTTPException, Query
 
 from models.fund import FundDetail, FundSummary
@@ -81,31 +79,22 @@ def recently_watched():
     return results
 
 
-def _is_fund_not_found(code: str, message: str) -> bool:
-    # 过渡方案：get_by_code 尚未用独立异常区分基金不存在和上游数据缺失。
-    # 仅匹配明确指向基金本身的消息，避免把“未找到净值数据”等错误误判为 404。
-    fund = r"(?:该?基金(?:代码)?|fund(?: code)?)"
-    identifier = rf"\s*[:：]?\s*{re.escape(code)}"
-    missing = r"(?:不存在|未找到|not found)"
-    return re.fullmatch(
-        rf"(?:{fund}{identifier}\s*{missing}"
-        rf"|{fund}\s*{missing}(?:{identifier})?"
-        rf"|未找到\s*{fund}(?:{identifier})?)[。.!！]?",
-        message.strip(),
-        flags=re.IGNORECASE,
-    ) is not None
-
-
 @router.get("/{code}", response_model=FundDetail)
 def get_fund(code: str):
     try:
         return fund_service.get_by_code(code)
-    except (fund_service.FundListUnavailableError, TimeoutError) as exc:
+    except fund_service.FundNotFoundError as exc:
+        # 只有服务层已确认不存在（新名录未命中）才 404，不再靠
+        # 消息文本猜测；FundNotFoundError 是 ValueError 子类，须先捕获。
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (
+        fund_service.FundListUnavailableError,
+        TimeoutError,
+        ValueError,
+    ) as exc:
+        # 名录不可用/旧名录无法确认、超时、净值不足或无效等数据
+        # 问题一律 503，不得误报为基金不存在。
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except ValueError as exc:
-        message = str(exc)
-        status_code = 404 if _is_fund_not_found(code, message) else 503
-        raise HTTPException(status_code=status_code, detail=message) from exc
 
 
 @router.get("/{code}/nav-history", response_model=list[NavPoint])
