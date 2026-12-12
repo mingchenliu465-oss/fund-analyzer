@@ -1,8 +1,13 @@
 """净值最小落库（nav_store）的单元测试。
 
-纪律与被测对象一致：只存累计净值、缺失行丢弃、取不到就返回空帧，
-绝不生成替代数据。
+纪律与被测对象一致：只存累计净值、缺失行丢弃、刷新失败保留旧数据，
+库中无数据且取不到时返回空帧，绝不生成替代数据。
 """
+
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -92,3 +97,96 @@ def test_get_nav_history_fetch_failure_returns_empty(tmp_path):
 
     result = nav_store.get_nav_history("000001", fetcher=failing_fetcher, db_path=tmp_path / "nav.db")
     assert result.empty
+
+
+_T0 = datetime(2024, 1, 5, 9, 0, 0)
+
+
+def test_refresh_merges_revisions_and_new_dates(tmp_path):
+    db = tmp_path / "nav.db"
+    fetcher = Mock(
+        side_effect=[
+            _frame([("2024-01-02", 1.0, 1.5), ("2024-01-03", 1.1, 1.65)]),
+            _frame([("2024-01-03", 1.1, 1.66), ("2024-01-04", 1.2, 1.8)]),
+        ]
+    )
+    nav_store.get_nav_history("000001", fetcher, db, now=_T0)
+    result = nav_store.get_nav_history("000001", fetcher, db, now=_T0 + timedelta(hours=2))
+
+    assert fetcher.call_count == 2
+    assert list(result["净值日期"].dt.strftime("%Y-%m-%d")) == [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+    ]
+    assert list(result["累计净值"]) == [1.5, 1.66, 1.8]
+
+
+@pytest.mark.parametrize("minutes", [30, 60])
+def test_no_refresh_within_backoff_interval(tmp_path, minutes):
+    db = tmp_path / "nav.db"
+    fetcher = Mock(return_value=_frame([("2024-01-02", 1.0, 1.5)]))
+    first = nav_store.get_nav_history("000001", fetcher, db, now=_T0)
+    second = nav_store.get_nav_history("000001", fetcher, db, now=_T0 + timedelta(minutes=minutes))
+    fetcher.assert_called_once_with("000001")
+    pd.testing.assert_frame_equal(second, first)
+
+
+def test_no_refresh_when_today_already_stored(tmp_path):
+    db = tmp_path / "nav.db"
+    fetcher = Mock(return_value=_frame([("2024-01-05", 1.0, 1.5)]))
+    nav_store.get_nav_history("000001", fetcher, db, now=_T0)
+    nav_store.get_nav_history("000001", fetcher, db, now=_T0 + timedelta(hours=5))
+    fetcher.assert_called_once_with("000001")
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("上游故障"), None, _frame([])], ids=["error", "none", "empty"]
+)
+def test_refresh_failure_keeps_stored_data_and_backs_off(tmp_path, failure):
+    db = tmp_path / "nav.db"
+    fetcher = Mock(side_effect=[_frame([("2024-01-02", 1.0, 1.5)]), failure])
+    first = nav_store.get_nav_history("000001", fetcher, db, now=_T0)
+    retry_at = _T0 + timedelta(hours=2)
+
+    result = nav_store.get_nav_history("000001", fetcher, db, now=retry_at)
+    pd.testing.assert_frame_equal(result, first)
+    assert fetcher.call_count == 2
+    again = nav_store.get_nav_history(
+        "000001", fetcher, db, now=retry_at + timedelta(minutes=10)
+    )
+    pd.testing.assert_frame_equal(again, first)
+    assert fetcher.call_count == 2
+
+
+def test_missing_fetch_meta_triggers_refresh(tmp_path):
+    db = tmp_path / "nav.db"
+    nav_store.save_nav("000001", _frame([("2024-01-02", 1.0, 1.5)]), db_path=db, now=_T0)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("DELETE FROM nav_fetch_meta WHERE code = ?", ("000001",))
+        conn.commit()
+    fetcher = Mock(return_value=_frame([("2024-01-03", 1.1, 1.65)]))
+
+    result = nav_store.get_nav_history("000001", fetcher, db, now=_T0)
+    fetcher.assert_called_once_with("000001")
+    assert list(result["累计净值"]) == [1.5, 1.65]
+
+
+def test_fetch_meta_uses_latest_date_after_merge(tmp_path):
+    db = tmp_path / "nav.db"
+    nav_store.save_nav("000001", _frame([("2024-01-05", 1.2, 1.8)]), db_path=db, now=_T0)
+    later = _T0 + timedelta(hours=2)
+    nav_store.save_nav("000001", _frame([("2024-01-02", 1.0, 1.5)]), db_path=db, now=later)
+
+    with closing(sqlite3.connect(db)) as conn:
+        meta = conn.execute(
+            "SELECT fetched_at, latest_date FROM nav_fetch_meta WHERE code = ?",
+            ("000001",),
+        ).fetchone()
+    assert meta == (later.isoformat(timespec="seconds"), "2024-01-05")
+
+
+def test_fetch_exception_propagates_when_store_empty(tmp_path):
+    fetcher = Mock(side_effect=RuntimeError("上游故障"))
+    with pytest.raises(RuntimeError, match="上游故障"):
+        nav_store.get_nav_history("000001", fetcher, tmp_path / "nav.db", now=_T0)
