@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { FundSummary, formatPercent } from "@/services/fund";
 import { Badge } from "./ui/badge";
+import { DataFreshnessBadge } from "./data-freshness";
 
 interface FundRankingsProps {
   funds: FundSummary[];
@@ -37,6 +38,7 @@ export function FundRankings({ funds }: FundRankingsProps) {
             <th className="px-3 py-2 font-medium">类型</th>
             <th className="px-3 py-2 text-right font-medium">近一年收益</th>
             <th className="px-3 py-2 text-right font-medium">风险等级</th>
+            <th className="px-3 py-2 font-medium">数据状态</th>
           </tr>
         </thead>
         <tbody>
@@ -78,6 +80,9 @@ export function FundRankings({ funds }: FundRankingsProps) {
               </td>
               <td className="px-3 py-2.5 text-right">
                 <Badge variant="outline">{fund.riskLevel ?? "—"}</Badge>
+              </td>
+              <td className="px-3 py-2.5">
+                <DataFreshnessBadge status={fund.navStatus} navDate={fund.navDate} />
               </td>
             </tr>
             );

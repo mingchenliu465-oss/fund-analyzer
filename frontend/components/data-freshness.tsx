@@ -1,0 +1,176 @@
+import { Badge } from "@/components/ui/badge";
+import type { FundDetail, FundStatisticsAudit } from "@/services/fund";
+
+// ── 数据新鲜度五态（与后端 fund_service.nav_data_status 一一对应）──
+// 前端只翻译后端状态，不按自然日差自行推断，避免周末/节假日误判。
+export type NavStatus = "fresh" | "stale" | "inactive" | "unavailable" | "unknown";
+
+export interface FreshnessMeta {
+  key: NavStatus;
+  label: string;
+  description: string;
+  variant: "positive" | "warning" | "negative" | "outline";
+}
+
+const FRESHNESS_META: Record<NavStatus, FreshnessMeta> = {
+  fresh: {
+    key: "fresh",
+    label: "更新正常",
+    description: "净值观测日处于允许的更新范围内（场外基金 T-1 属正常）。",
+    variant: "positive",
+  },
+  stale: {
+    key: "stale",
+    label: "更新滞后",
+    description: "已有净值数据，但观测日明显早于最近交易日；以下指标基于截至该日的历史数据。",
+    variant: "warning",
+  },
+  inactive: {
+    key: "inactive",
+    label: "长期未更新",
+    description: "长期未取得新净值，当前展示的是历史数据，不代表基金仍在正常运作。",
+    variant: "negative",
+  },
+  unavailable: {
+    key: "unavailable",
+    label: "暂无可用数据",
+    description: "没有可靠的净值观测值，相关指标无法计算。",
+    variant: "outline",
+  },
+  unknown: {
+    key: "unknown",
+    label: "新鲜度未知",
+    description: "已有观测值，但暂时无法确认是否为最新（例如交易日历不可用）。",
+    variant: "outline",
+  },
+};
+
+/** 未识别/缺失状态一律降级为 unknown，绝不冒充 fresh。 */
+export function freshnessMeta(status: string | null | undefined): FreshnessMeta {
+  if (status && status in FRESHNESS_META) {
+    return FRESHNESS_META[status as NavStatus];
+  }
+  return FRESHNESS_META.unknown;
+}
+
+export function formatSnapshotAt(snapshotAt: string | null | undefined): string | null {
+  if (!snapshotAt) return null;
+  return snapshotAt.slice(0, 16).replace("T", " ");
+}
+
+export function DataFreshnessBadge({
+  status,
+  navDate,
+  snapshotAt,
+}: {
+  status: string | null | undefined;
+  navDate?: string | null;
+  snapshotAt?: string | null;
+}) {
+  const meta = freshnessMeta(status);
+  const snapshot = formatSnapshotAt(snapshotAt);
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+      <Badge variant={meta.variant} title={meta.description}>
+        {meta.label}
+      </Badge>
+      {navDate ? (
+        <span className="text-xs text-muted-foreground">净值日期 {navDate}</span>
+      ) : null}
+      {snapshot ? (
+        <span className="text-xs text-muted-foreground">
+          上次成功数据 · 生成于 {snapshot}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * 基金详情页「数据说明」：来源、观测日期、口径与样本限制。
+ * 只展示接口真实提供的字段；缺失就写未知，不用抓取时间冒充观测日期。
+ */
+export function FundDataNotes({
+  fund,
+  statisticsAudit,
+  exchangeTraded,
+}: {
+  fund: FundDetail;
+  statisticsAudit?: FundStatisticsAudit | null;
+  exchangeTraded?: boolean;
+}) {
+  const meta = freshnessMeta(fund.navStatus);
+  const snapshot = formatSnapshotAt(fund.snapshotAt);
+  const rows: { label: string; value: React.ReactNode }[] = [
+    {
+      label: "数据来源",
+      value: "东方财富等公开接口，经 AKShare 获取；接口可能延迟或暂时不可用。",
+    },
+    {
+      label: "净值日期",
+      value: fund.navDate ?? "未知（数据源未提供观测日期）",
+    },
+    {
+      label: "新鲜度",
+      value: (
+        <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+          <Badge variant={meta.variant}>{meta.label}</Badge>
+          <span className="text-muted-foreground">{meta.description}</span>
+        </span>
+      ),
+    },
+    {
+      label: "数据快照",
+      value: snapshot
+        ? `本条为上次成功数据，生成于 ${snapshot}；快照时间不是净值日期。`
+        : "未标注快照（非快照恢复数据）。",
+    },
+    {
+      label: "收益与风险口径",
+      value: exchangeTraded
+        ? "收益、回撤与波动率按累计净值计算；场内交易价格与基金净值是两个口径，差额为折溢价。"
+        : "收益、回撤与波动率按累计净值计算，避免把分红误算成亏损；单位净值见页面上方。",
+    },
+    {
+      label: "持仓报告期",
+      value: fund.holdingsAsOf
+        ? `${fund.holdingsAsOf}（定期披露的前十大持仓，不代表当前持仓）`
+        : "报告期未知",
+    },
+    {
+      label: "行业报告期",
+      value: fund.sectorsAsOf
+        ? `${fund.sectorsAsOf}（定期披露，不代表当前配置）`
+        : "报告期未知",
+    },
+    {
+      label: "样本限制",
+      value: statisticsAudit
+        ? `净值观测 ${statisticsAudit.observations} 条${
+            statisticsAudit.dataStart && statisticsAudit.dataEnd
+              ? `（${statisticsAudit.dataStart} 至 ${statisticsAudit.dataEnd}）`
+              : ""
+          }；历史统计受样本长度与数据缺失影响，不代表未来表现。`
+        : "历史统计受样本长度与数据缺失影响；样本不足的指标会显示为数据不足，不代表未来表现。",
+    },
+  ];
+
+  return (
+    <section className="mt-8 border border-border">
+      <h2 className="border-b border-border px-4 py-3 text-sm font-semibold">
+        数据说明
+      </h2>
+      <dl>
+        {rows.map((row) => (
+          <div
+            key={row.label}
+            className="grid grid-cols-[7rem_1fr] gap-x-4 border-b border-border/60 px-4 py-2.5 text-sm last:border-0"
+          >
+            <dt className="text-muted-foreground">{row.label}</dt>
+            <dd className="leading-relaxed">{row.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}

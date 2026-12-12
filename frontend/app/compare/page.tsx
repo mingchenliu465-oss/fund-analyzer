@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { freshnessMeta } from "@/components/data-freshness";
 import { motion } from "framer-motion";
 import { Plus, Search, X, Download, BarChart3 } from "lucide-react";
 import Link from "next/link";
@@ -190,9 +191,8 @@ export default function ComparePage() {
     metricRow("类型", (d) => d.type),
     metricRow("净值", (d) => d.nav, (v) => v.toFixed(4)),
     metricRow("净值日期", (d) => d.navDate),
-    metricRow("数据状态", (d) =>
-      d.navStatus === "stale" ? "stale（快照）" : d.navStatus
-    ),
+    // stale 只表示观测日滞后，不等于快照恢复；统一用五态中文标签。
+    metricRow("数据状态", (d) => freshnessMeta(d.navStatus).label),
     metricRow("日收益", (d) => d.returns?.daily, formatPercent, true),
     metricRow("周收益", (d) => d.returns?.weekly, formatPercent, true),
     metricRow("月收益", (d) => d.returns?.monthly, formatPercent, true),

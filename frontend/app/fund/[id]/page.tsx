@@ -31,6 +31,7 @@ import { DrawdownChart } from "@/components/drawdown-chart";
 import { RiskIndicatorTable } from "@/components/risk-indicator-table";
 import { TopHoldingsTable } from "@/components/top-holdings-table";
 import { PeerComparison } from "@/components/peer-comparison";
+import { DataFreshnessBadge, FundDataNotes } from "@/components/data-freshness";
 import {
   FUND_DETAIL_MAX_RETRIES,
   formatPercent,
@@ -383,7 +384,10 @@ export default function FundDetailPage() {
           </div>
           <div className="shrink-0 text-left sm:text-right">
             <div className="text-xs text-muted-foreground">
-              最新净值{fund.navDate ? ` · ${fund.navDate}` : ""}
+              {fund.navDate ? `净值 · ${fund.navDate}` : "净值"}
+            </div>
+            <div className="mt-1.5 flex sm:justify-end">
+              <DataFreshnessBadge status={fund.navStatus} snapshotAt={fund.snapshotAt} />
             </div>
             <div className="mt-1 flex items-baseline gap-3 sm:justify-end">
               <span
@@ -414,7 +418,9 @@ export default function FundDetailPage() {
         </div>
       </header>
 
-      {/* 诊断：一句白话结论 */}
+      <FundDataNotes fund={fund} statisticsAudit={statisticsAudit} exchangeTraded={exchangeTraded} />
+
+      {/* 历史表现：一句白话事实陈述 */}
       <section className="mt-6 flex gap-4">
         <div className="w-[3px] shrink-0 bg-positive" aria-hidden />
         <div>
@@ -431,7 +437,7 @@ export default function FundDetailPage() {
         <QuoteCell label="周收益" value={formatPercent(fund.returns.weekly)} tone={returnTone(fund.returns.weekly)} note={fund.returns.weekly == null ? "数据不足" : undefined} />
         <QuoteCell label="月收益" value={formatPercent(fund.returns.monthly)} tone={returnTone(fund.returns.monthly)} note={fund.returns.monthly == null ? "数据不足" : undefined} />
         <QuoteCell label="近一年收益" value={formatPercent(fund.returns.yearly)} tone={returnTone(fund.returns.yearly)} note={fund.returns.yearly == null ? "历史不足一年" : "近 12 个月"} />
-        <QuoteCell label="回撤修复" value={recoveryStatus} tone={recoveryClass} note="按最新净值与历史高点" />
+        <QuoteCell label="回撤修复" value={recoveryStatus} tone={recoveryClass} note="按最近净值与历史高点" />
         <QuoteCell label="最大回撤" value={formatPercent(fund.metrics.maxDrawdown)} tone="text-negative" note="成立以来极端情况" />
         <QuoteCell label="夏普比率" value={formatRatio(fund.metrics.sharpe)} note="风险调整后收益" />
         <QuoteCell label="波动率" value={formatPercent(fund.metrics.volatility)} note="年度波动幅度" />
@@ -479,7 +485,7 @@ export default function FundDetailPage() {
             </h2>
             <p className="mt-1 text-xs text-muted-foreground">
               {fund.type === "ETF"
-                ? "红涨绿跌 · OHLC 蜡烛图 · 实时行情"
+                ? "红涨绿跌 · OHLC 蜡烛图 · 场内行情数据（可能延迟）"
                 : isLof
                   ? "红涨绿跌 · OHLC 蜡烛图 · 场内交易价格（非净值）"
                   : "净值折线 · 日/周/月度净值点 · T-1净值，交易日盘后更新"}
@@ -544,7 +550,7 @@ export default function FundDetailPage() {
         </div>
         <p className="mt-2 border-t border-border pt-2 text-[11px] leading-relaxed text-muted-foreground">
           {fund.type === "ETF"
-            ? "ETF 为场内实时行情（含开/高/低/收与成交量），盘中实时更新。"
+            ? "ETF 为场内行情数据（含开/高/低/收与成交量），经东方财富等公开接口获取，可能延迟，不保证盘中实时；场内价格与基金净值是两个口径。"
             : isLof
               ? "LOF 在交易所挂牌交易，此处展示场内行情（开/高/低/收与成交量）；场内价格与基金净值是两个数，差额为折溢价，净值见页面上方。数据源不可用时此处不会显示任何替代数据。"
               : "场外基金每个交易日仅一个单位净值，此处展示净值走势（非 K 线）；净值为 T-1，交易日盘后更新。数据源不可用时此处不会显示任何替代数据。"}

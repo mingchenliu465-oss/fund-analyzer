@@ -799,7 +799,7 @@ def attribution() -> dict:
         "losers_count": 0,
         "top_gainer_name": None,
         "top_loser_name": None,
-        "note": "场外基金为 T-1 净值，ETF 为实时/收盘价",
+        "note": "场外基金为 T-1 净值，ETF 为场内行情价/收盘价（公开接口获取，可能延迟）",
     }
     if not holdings:
         return {
