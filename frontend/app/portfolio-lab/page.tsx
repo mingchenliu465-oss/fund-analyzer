@@ -289,7 +289,7 @@ function Results({ result: r }: { result: PortfolioLabResult }) {
             </div>
           ))}
         </dl>
-        {!hasUnavailableFund(r) && r.rebalance_dates.length > 0 && (
+        {r.status === "ok" && r.rebalance_dates.length > 0 && (
           <details className="mt-3 border-t border-border">
             <summary className="min-h-11 cursor-pointer py-3 text-sm">再平衡日期（{r.rebalance_dates.length} 次）</summary>
             <p className={`${hint} flex flex-wrap gap-x-3 gap-y-1 tabular-nums`}>

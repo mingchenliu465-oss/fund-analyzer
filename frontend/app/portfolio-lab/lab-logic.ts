@@ -179,7 +179,7 @@ export function labSummary(r: PortfolioLabResult) {
   const skipped = hasUnavailableFund(r);
   const interval = r.common_start_date && r.common_end_date
     ? `${r.common_start_date} 至 ${r.common_end_date}` : "无共同区间";
-  const rebalances = skipped ? "未计算" : `${r.rebalance_dates.length} 次`;
+  const rebalances = r.status !== "ok" ? "未计算" : `${r.rebalance_dates.length} 次`;
   return [
     ["共同区间", skipped ? "未计算" : interval],
     ["共同观测数", skipped ? "未计算" : `${r.common_observations} 个（至少需 ${r.min_common_observations} 个）`],
@@ -225,8 +225,9 @@ export function labTables(r: PortfolioLabResult): LabTable[] {
     title: "数据覆盖",
     headers: ["基金", "观测总数", "区间内", "共同", "被交集剔除", "数据起止", "净值状态", "说明"],
     rows: r.funds.map((f) => [
-      fundName(f), f.observations_total ?? "未知", f.observations_in_range,
-      skipped ? "未计算" : f.observations_common, skipped ? "未计算" : f.dropped_by_intersection,
+      fundName(f), f.observations_total ?? "未知", f.observations_in_range ?? "未知",
+      skipped ? "未计算" : f.observations_common ?? "未计算",
+      skipped ? "未计算" : f.dropped_by_intersection ?? "未计算",
       `${f.data_start ?? "—"} 至 ${f.data_end ?? "—"}`,
       navStatusLabel(f.nav_status), f.unavailable_reason ?? (f.status === "unavailable" ? "不可用" : "—"),
     ]),
@@ -255,8 +256,8 @@ export function labTables(r: PortfolioLabResult): LabTable[] {
     },
     {
       title: "分年度收益",
-      headers: ["年份", "收益", "起始日", "结束日", "覆盖情况"],
-      rows: r.yearly.map((y) => [y.year, change(y.return), y.start_date, y.end_date, y.partial ? "非完整年" : "完整年"]),
+      headers: ["年份", "收益", "基数日", "起始日", "结束日", "覆盖情况"],
+      rows: r.yearly.map((y) => [y.year, change(y.return), y.base_date ?? "—", y.start_date, y.end_date, y.partial ? "非完整年" : "完整年"]),
       empty: "本区间无分年度数据。",
     },
     {
@@ -285,7 +286,7 @@ export function buildLabReport(r: PortfolioLabResult, exportedAt: Date): string 
     `- 假设金额 ${money(r.hypothetical_amount)} 元`,
     ...labSummary(r).map(([title, detail]) => `- ${title} ${md(detail)}`),
   ];
-  if (!hasUnavailableFund(r) && r.rebalance_dates.length) lines.push(`- 再平衡日期 ${md(r.rebalance_dates.join("、"))}`);
+  if (r.status === "ok" && r.rebalance_dates.length) lines.push(`- 再平衡日期 ${md(r.rebalance_dates.join("、"))}`);
   if (r.status === "ok" && r.metrics) {
     lines.push("", "## 组合指标", "", ...labMetrics(r.metrics).map((m) =>
       `- ${m.label} ${m.text}（${md(m.note)}）`));

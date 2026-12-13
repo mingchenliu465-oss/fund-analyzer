@@ -20,7 +20,7 @@ class SimulationRequest(BaseModel):
     items: list[SimulationItem] = Field(min_length=2, max_length=6)
     range: str = Field(default="3Y", json_schema_extra={"enum": list(comparison_service.RANGE_DAYS)})
     rebalance: str = Field(default="none", json_schema_extra={"enum": list(portfolio_lab_service.REBALANCE)})
-    hypothetical_amount: float = Field(default=100000, gt=0, le=1e9, description="假设金额")
+    hypothetical_amount: float = Field(default=100000, ge=0.01, le=1e9, description="假设金额")
 
 
 def _validation_message(error: dict) -> str:
@@ -37,7 +37,7 @@ def _validation_message(error: dict) -> str:
         "weight": "权重必须为大于 0 的有限数值",
         "range": "模拟区间必须为字符串",
         "rebalance": "再平衡方式必须为字符串",
-        "hypothetical_amount": "假设金额必须为大于 0 且不超过 10 亿的有限数值",
+        "hypothetical_amount": "假设金额必须为 0.01 至 10 亿元的有限数值",
     }.get(field, "请提供包含基金列表 items 的 JSON 对象")
 
 
@@ -70,5 +70,7 @@ def simulate(body: SimulationRequest):
             rebalance=body.rebalance,
             amount=body.hypothetical_amount,
         )
-    except ValueError as exc:
+    except portfolio_lab_service.InvalidSimulationInput as exc:
+        # 只把参数校验错误映射为 422；数据源/内部 ValueError 交统一异常处理，
+        # 不误报成用户参数问题，也不回显底层异常原文。
         raise HTTPException(422, str(exc)) from exc

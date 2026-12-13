@@ -14,6 +14,10 @@ from services.comparison_service import MIN_COMMON_OBSERVATIONS, RANGE_DAYS
 
 REBALANCE = {"none": None, "monthly": "M", "quarterly": "Q", "yearly": "Y"}
 
+
+class InvalidSimulationInput(ValueError):
+    """请求参数不合法；与数据源/内部计算的 ValueError 区分，接口只把前者映射为 422。"""
+
 DEFINITIONS = (
     "假设金额只用于历史情景模拟，代表用户设定的初始资金，不涉及真实持仓。",
     "共同区间取全部基金在请求范围内真实观测日的交集，不补零、不向前填充。",
@@ -27,10 +31,12 @@ DEFINITIONS = (
     "年化收益按共同区间首尾自然日差和每年 365.25 天几何折算，日差非正或溢出时为空。",
     "波动率和相关性均剔除跨缺口的多日收益，包括任一基金有中间观测日被交集剔除的步进。"
     "年化波动率为组合单日收益样本标准差（ddof=1）乘以 √252，volatility_sample_count 少于 2 时为空。",
-    "相关性为基金单日收益的 Pearson 相关系数，样本数见 sample_counts。少于 3 个样本或零方差（含浮点误差范围内）时为空，历史相关性不代表未来对冲效果。",
+    "相关性为基金单日收益的 Pearson 相关系数，样本数见 sample_counts。少于 3 个样本或零方差（含浮点误差范围内）时为空，历史相关性不代表未来对冲效果。"
+    "有效单日收益超出可表示范围时，波动率及涉及该基金的相关性为空，不删除极端样本后继续给出看似有效的指标。",
     "最大回撤和峰谷日期取自同一组合价值序列的最深回撤，最多列出三个回撤事件。",
-    "年度起止日期为年内首末共同观测日，收益以上年末共同观测价值为基数，首年用组合首日。"
-    "首年只有一个观测或缺上年基数时收益为空。1 月或 12 月缺少共同观测的年份标记为 partial。",
+    "年度起止日期为年内首末共同观测日，base_date 为收益基数日。收益以上年 12 月的末次共同观测价值为基数，"
+    "首年用组合首日。上年末次观测不在 12 月、首年只有一个观测或缺上年基数时收益为空，不把跨缺口收益算作年度收益。"
+    "1 月或 12 月缺少共同观测的年份标记为 partial。",
     "归一化曲线首日为 100。单项收益率或波动率超出可表示范围时返回空值。",
     "本历史模拟不构成买卖建议，也不预测未来。",
 )
@@ -38,56 +44,73 @@ DEFINITIONS = (
 
 def _validate(codes, weights, range_key, rebalance, amount) -> None:
     if not codes or len(codes) != len(weights):
-        raise ValueError("每只基金都须指定一个权重")
+        raise InvalidSimulationInput("每只基金都须指定一个权重")
     if len(set(codes)) != len(codes):
-        raise ValueError("基金代码重复")
+        raise InvalidSimulationInput("基金代码重复")
     if any(not math.isfinite(w) or w <= 0 for w in weights):
-        raise ValueError("权重必须为大于 0 的有限数值")
+        raise InvalidSimulationInput("权重必须为大于 0 的有限数值")
     # 十进制比较，避免把 0.999、1.001 等边界值误判为越界。
     total = sum(Decimal(str(w)) for w in weights)
     if abs(total - 1) > Decimal("0.001"):
-        raise ValueError(f"权重合计为 {total}，须在 1 ± 0.001 内，请修改权重")
+        raise InvalidSimulationInput(f"权重合计为 {total}，须在 1 ± 0.001 内，请修改权重")
     if range_key not in RANGE_DAYS:
-        raise ValueError("不支持的模拟区间，支持值为 " + "、".join(RANGE_DAYS))
+        raise InvalidSimulationInput("不支持的模拟区间，支持值为 " + "、".join(RANGE_DAYS))
     if rebalance not in REBALANCE:
-        raise ValueError("不支持的再平衡方式，支持值为 " + "、".join(REBALANCE))
-    if not math.isfinite(amount) or not 0 < amount <= 1e9:
-        raise ValueError("假设金额必须为大于 0 且不超过 10 亿的有限数值")
+        raise InvalidSimulationInput("不支持的再平衡方式，支持值为 " + "、".join(REBALANCE))
+    if not math.isfinite(amount) or not 0.01 <= amount <= 1e9:
+        raise InvalidSimulationInput("假设金额必须为 0.01 至 10 亿元的有限数值")
 
 
 def _select(entry: dict, weight: float, start: date | None, as_of: date) -> tuple[dict, pd.Series | None]:
-    """报告完整清洗历史的覆盖范围，再按观测日裁剪，保留自身日期以识别交集缺口。"""
-    frame = entry["frame"]
-    count = len(frame) if frame is not None else None
-    dates = pd.DatetimeIndex(frame["净值日期"]).normalize() if count else None
+    """报告完整清洗历史的覆盖范围，再按观测日裁剪，保留自身日期以识别交集缺口。
+
+    取数失败（frame 为 None）时区间内观测数未知，返回 None 而不是 0；
+    未执行交集前 observations_common / dropped_by_intersection 同样为 None。
+    """
+    frame = entry.get("frame")
     reason = entry.get("unavailable_reason")
+    count = len(frame) if frame is not None else None
+    dates = None
     selected = None
-    if not count or count < 2:
-        reason = reason or "有效净值观测不足，至少需要 2 个观测"
-    elif not reason:
-        index = pd.Series(frame["总收益指数"].to_numpy(dtype=float), index=dates, name=entry["code"])
-        if not np.isfinite(index).all() or (index <= 0).any():
-            reason = "总收益指数包含非有限或非正值"
-        else:
+    in_range = None
+    range_start = range_end = None
+    if frame is None:
+        reason = reason or "净值数据不可用"
+    else:
+        try:
+            dates = pd.DatetimeIndex(frame["净值日期"]).normalize()
+            index = pd.Series(frame["总收益指数"].to_numpy(dtype=float), index=dates, name=entry["code"])
+        except (KeyError, TypeError, ValueError):
+            reason = reason or "净值数据结构异常，无法参与模拟"
+            index = None
+        if index is not None:
             index = index[~index.index.duplicated(keep="last")].sort_index()
             lower = pd.Timestamp(start) if start else None
-            selected = index.loc[lower:pd.Timestamp(as_of)]
-
-    in_range = len(selected) if selected is not None else 0
+            sliced = index.loc[lower:pd.Timestamp(as_of)]
+            in_range = len(sliced)
+            if in_range:
+                range_start = sliced.index[0].date().isoformat()
+                range_end = sliced.index[-1].date().isoformat()
+            if not count or count < 2:
+                reason = reason or "有效净值观测不足，至少需要 2 个观测"
+            elif not np.isfinite(index).all() or (index <= 0).any():
+                reason = reason or "总收益指数包含非有限或非正值"
+            elif not reason:
+                selected = sliced
     row = {
         "code": entry["code"],
         "name": entry.get("name"),
         "status": "unavailable" if reason else "available",
         "unavailable_reason": reason,
         "nav_status": entry.get("nav_status"),
-        "data_start": dates.min().date().isoformat() if count else None,
-        "data_end": dates.max().date().isoformat() if count else None,
+        "data_start": dates.min().date().isoformat() if dates is not None and len(dates) else None,
+        "data_end": dates.max().date().isoformat() if dates is not None and len(dates) else None,
         "observations_total": count,
         "observations_in_range": in_range,
-        "in_range_start": selected.index[0].date().isoformat() if in_range else None,
-        "in_range_end": selected.index[-1].date().isoformat() if in_range else None,
-        "observations_common": 0,
-        "dropped_by_intersection": in_range,
+        "in_range_start": range_start,
+        "in_range_end": range_end,
+        "observations_common": None,
+        "dropped_by_intersection": None,
         "duplicates_removed": entry.get("duplicates_removed", 0),
         "invalid_rows_removed": entry.get("invalid_rows_removed", 0),
         "target_weight": weight,
@@ -112,18 +135,23 @@ def _path(common: pd.DataFrame, weights: list[float], rebalance: str, amount: fl
 
     values = np.empty(len(common))
     values[0] = amount
-    profit = np.zeros(len(target))
+    profit_terms: list[list[float]] = [[] for _ in target]
     snapshots = [{"date": dates[0].date().isoformat(), "weights": dict(zip(common.columns, weights))}]
     start = 0
     for end in sorted(changes | {len(common) - 1}):
         initial = target * values[start]
         shares = initial / levels[start]
+        if (initial <= 0).any() or (shares <= 0).any() or not np.isfinite(shares).all():
+            raise ValueError("份额计算下溢或溢出，无法可靠模拟")
         # 不改用户权重。保留分配差额，避免再平衡本身增减组合价值。
         balance = values[start] - math.fsum(initial)
         positions = levels[start + 1:end + 1] * shares
         values[start + 1:end + 1] = positions.sum(axis=1) + balance
         final = positions[-1]
-        profit += final - initial
+        for i in range(len(target)):
+            # 不先做 final-initial：极端涨跌后相减会灾难性消减，
+            # 保留正负现金项用 fsum 稳定求和，舍入前贡献和才等于总收益。
+            profit_terms[i].extend((float(final[i]), -float(initial[i])))
         if values[end] <= 0:
             raise ValueError("组合价值非正，无法继续计算收益")
         snapshots.append({
@@ -142,7 +170,7 @@ def _path(common: pd.DataFrame, weights: list[float], rebalance: str, amount: fl
         "normalized": (values / amount * 100).tolist(),
         "end_values": final,
         "end_balance": float(balance),
-        "contributions": profit / amount,
+        "contributions": np.array([math.fsum(terms) for terms in profit_terms]) / amount,
         "rebalance_dates": [dates[i].date().isoformat() for i in sorted(changes)],
         "weight_snapshots": snapshots,
     }
@@ -150,18 +178,33 @@ def _path(common: pd.DataFrame, weights: list[float], rebalance: str, amount: fl
 
 def _daily_samples(
     common: pd.DataFrame, selected: list[pd.Series], values: pd.Series,
-) -> tuple[pd.DataFrame, pd.Series]:
+) -> tuple[pd.DataFrame, pd.Series, set[int], bool]:
     gaps = fund_service.multi_day_gap_mask(pd.Series(common.index)).to_numpy(copy=True)
     gaps[0] = True  # 首日没有收益样本
     for own in selected:
         # 相邻共同日在原序列中的行号不连续，等价于 _common_results 的 gap_positions。
         gaps[1:] |= np.diff(own.index.get_indexer(common.index)) > 1
-    fund_returns = common.pct_change(fill_method=None).loc[~gaps]
-    portfolio_returns = values.pct_change(fill_method=None).loc[~gaps]
-    return fund_returns.where(np.isfinite(fund_returns)), portfolio_returns[np.isfinite(portfolio_returns)]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        raw_fund = common.pct_change(fill_method=None)
+        raw_portfolio = values.pct_change(fill_method=None)
+    # 有效步进的收益溢出为 inf 时不能静默删样本：标记受影响基金与组合，
+    # 调用方把对应指标置空。缺口步进不计入，也就不触发。
+    overflow_funds = {
+        i for i in range(raw_fund.shape[1])
+        if np.isinf(raw_fund.iloc[~gaps, i].to_numpy(dtype=float)).any()
+    }
+    portfolio_overflow = bool(np.isinf(raw_portfolio.to_numpy(dtype=float)[~gaps]).any())
+    fund_returns = raw_fund.loc[~gaps]
+    portfolio_returns = raw_portfolio.loc[~gaps]
+    return (
+        fund_returns.where(np.isfinite(fund_returns)),
+        portfolio_returns[np.isfinite(portfolio_returns)],
+        overflow_funds,
+        portfolio_overflow,
+    )
 
 
-def _correlation(returns: pd.DataFrame) -> dict:
+def _correlation(returns: pd.DataFrame, overflow_funds: set[int] | None = None) -> dict:
     valid = returns.notna().astype(int)
     # 等比指数的单日涨幅可能只差几个浮点末位。先识别零方差，再按列缩放，
     # 避免极大收益的平方溢出导致 Pearson 系数被误报为零。原始样本数不变。
@@ -169,11 +212,15 @@ def _correlation(returns: pd.DataFrame) -> dict:
     spread = returns.max() - returns.min()
     varying = spread > 2 * np.finfo(float).eps * scale.clip(lower=1)
     coefficients = returns.div(scale.where(varying)).corr(method="pearson", min_periods=3)
+    overflow = overflow_funds or set()
     return {
         "codes": list(returns.columns),
         "matrix": [
-            [round(r, 6) if math.isfinite(r) else None for r in row]
-            for row in coefficients.to_numpy().tolist()
+            [
+                None if i in overflow or j in overflow or not math.isfinite(r) else round(r, 6)
+                for j, r in enumerate(row)
+            ]
+            for i, row in enumerate(coefficients.to_numpy().tolist())
         ],
         "sample_counts": (valid.T @ valid).to_numpy().tolist(),
     }
@@ -189,14 +236,16 @@ def _yearly(values: pd.Series) -> list[dict]:
     previous = None
     for year, group in values.groupby(values.index.year):
         first, last = group.index[0], group.index[-1]
-        base = None
+        base = base_date = None
         if previous is None and len(group) >= 2:
-            base = float(group.iloc[0])
-        elif previous is not None and previous.year == year - 1:
-            base = float(values.loc[previous])
+            base, base_date = float(group.iloc[0]), first
+        elif previous is not None and previous.year == year - 1 and previous.month == 12:
+            # 上年末次观测不在 12 月时，中间缺口未知，跨缺口收益不能算作本年度收益。
+            base, base_date = float(values.loc[previous]), previous
         rows.append({
             "year": int(year),
             "return": _period_return(base, float(group.iloc[-1]), 6) if base is not None else None,
+            "base_date": base_date.date().isoformat() if base_date is not None else None,
             "start_date": first.date().isoformat(),
             "end_date": last.date().isoformat(),
             "partial": first.month != 1 or last.month != 12,
@@ -218,11 +267,11 @@ def simulate_cleaned(
     codes = [entry["code"] for entry in entries]
     if isinstance(weights, dict):
         if set(weights) != set(codes):
-            raise ValueError("基金代码与权重不匹配")
+            raise InvalidSimulationInput("基金代码与权重不匹配")
         weights = [weights[code] for code in codes]
     _validate(codes, weights, range_key, rebalance, amount)
     if min_common < 2:
-        raise ValueError("至少需要 2 个共同观测")
+        raise InvalidSimulationInput("至少需要 2 个共同观测")
     days = RANGE_DAYS[range_key]
     start = as_of - timedelta(days=days) if days is not None else None
     funds, selected, failures = [], [], []
@@ -285,13 +334,18 @@ def simulate_cleaned(
 
     values = path["values"]
     end = float(values.iloc[-1])
-    daily, portfolio_daily = _daily_samples(common, selected, values)
+    daily, portfolio_daily, overflow_funds, portfolio_overflow = _daily_samples(common, selected, values)
     volatility = None
-    if len(portfolio_daily) >= 2:
-        with np.errstate(over="ignore", invalid="ignore"):
-            vol = float(portfolio_daily.std(ddof=1)) * math.sqrt(252)
-        if math.isfinite(vol):
-            volatility = round(vol, 6)
+    if len(portfolio_daily) >= 2 and not portfolio_overflow:
+        # 先按最大绝对收益缩放再算标准差，避免中间平方溢出把可表示的波动率误报为空。
+        scale = float(portfolio_daily.abs().max())
+        if scale == 0:
+            volatility = 0.0
+        else:
+            with np.errstate(over="ignore", invalid="ignore"):
+                vol = float((portfolio_daily / scale).std(ddof=1)) * scale * math.sqrt(252)
+            if math.isfinite(vol):
+                volatility = round(vol, 6)
     episodes = comparison_service.drawdown_episodes(dates, values.tolist(), top_n=3)
     deepest = episodes[0] if episodes else None
     nav = pd.DataFrame({"净值日期": common.index, "总收益指数": values.to_numpy()})
@@ -323,7 +377,7 @@ def simulate_cleaned(
         },
         drawdown_episodes=episodes,
         yearly=_yearly(values),
-        correlation=_correlation(daily),
+        correlation=_correlation(daily, overflow_funds),
         series=[
             {"date": day.isoformat(), "value": round(v, 2), "normalized": round(normalized, 4)}
             for day, v, normalized in zip(dates, values, path["normalized"])

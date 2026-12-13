@@ -1131,7 +1131,12 @@ export interface PortfolioLabPayload {
   hypothetical_amount: number;
 }
 
-export interface PortfolioLabFund extends Omit<ComparisonFund, "metrics" | "drawdown_episodes" | "series"> {
+export interface PortfolioLabFund extends Omit<ComparisonFund,
+  "metrics" | "drawdown_episodes" | "series" | "observations_in_range" | "observations_common" | "dropped_by_intersection"> {
+  // 取数失败时区间内观测数未知；未执行交集前共同/剔除数未计算，均为 null 不是 0。
+  observations_in_range: number | null;
+  observations_common: number | null;
+  dropped_by_intersection: number | null;
   target_weight: number;
   start_weight: number | null;
   end_weight: number | null;
@@ -1163,6 +1168,7 @@ export interface PortfolioLabResult extends Omit<ComparisonResult, "funds"> {
   yearly: {
     year: number;
     return: number | null;
+    base_date: string | null;
     start_date: string;
     end_date: string;
     partial: boolean;
@@ -1172,17 +1178,18 @@ export interface PortfolioLabResult extends Omit<ComparisonResult, "funds"> {
   correlation: PortfolioLabCorrelation | null;
 }
 
-function validCorrelation(c: PortfolioLabCorrelation): boolean {
+function validCorrelation(c: PortfolioLabCorrelation, expected: string[]): boolean {
   const { codes, matrix, sample_counts: counts } = c;
-  return Array.isArray(codes) && codes.length > 0 &&
+  return Array.isArray(codes) && codes.length === expected.length &&
+    new Set(codes).size === codes.length && expected.every((code) => codes.includes(code)) &&
     Array.isArray(matrix) && matrix.length === codes.length &&
     Array.isArray(counts) && counts.length === codes.length &&
     codes.every((code, i) =>
       typeof code === "string" &&
       Array.isArray(matrix[i]) && matrix[i].length === codes.length &&
-      matrix[i].every((v) => v === null || Number.isFinite(v)) &&
+      matrix[i].every((v) => v === null || (Number.isFinite(v) && v >= -1 && v <= 1)) &&
       Array.isArray(counts[i]) && counts[i].length === codes.length &&
-      counts[i].every(Number.isFinite)
+      counts[i].every((v) => Number.isInteger(v) && v >= 0)
     );
 }
 
@@ -1190,12 +1197,16 @@ function validLabResult(r: PortfolioLabResult, payload: PortfolioLabPayload): bo
   const text = (v: unknown) => typeof v === "string";
   const textOrNull = (v: unknown) => v === null || text(v);
   const numberOrNull = (v: unknown) => v === null || Number.isFinite(v);
+  const countOrNull = (v: unknown) => v === null || (Number.isInteger(v) && (v as number) >= 0);
   if (!r || !Array.isArray(r.funds) || r.funds.length !== payload.items.length ||
-      !r.funds.every((f) => f && text(f.code) && text(f.status) &&
+      !r.funds.every((f) => f && text(f.code) &&
+        (f.status === "available" || f.status === "unavailable") &&
         [f.name, f.unavailable_reason, f.nav_status, f.data_start, f.data_end].every(textOrNull) &&
-        numberOrNull(f.observations_total) && Number.isFinite(f.target_weight) &&
-        [f.observations_in_range, f.observations_common, f.dropped_by_intersection].every(Number.isFinite)) ||
-      !payload.items.every(({ code }) => r.funds.some((f) => f.code === code)) ||
+        countOrNull(f.observations_total) && Number.isFinite(f.target_weight) &&
+        [f.observations_in_range, f.observations_common, f.dropped_by_intersection].every(countOrNull)) ||
+      !payload.items.every(({ code, weight }) =>
+        r.funds.some((f) => f.code === code && f.target_weight === weight)) ||
+      r.hypothetical_amount !== payload.hypothetical_amount ||
       !Array.isArray(r.definitions) || !r.definitions.every(text) ||
       !Array.isArray(r.rebalance_dates) || !r.rebalance_dates.every(text) ||
       !Array.isArray(r.drawdown_episodes) || !Array.isArray(r.yearly) ||
@@ -1210,7 +1221,7 @@ function validLabResult(r: PortfolioLabResult, payload: PortfolioLabPayload): bo
     return typeof r.reason === "string" && r.metrics === null && !r.series.length && r.correlation === null;
   }
   const m = r.metrics;
-  return r.status === "ok" && !!m &&
+  return r.status === "ok" && !!m && r.funds.every((f) => f.status === "available") &&
     [m.start_value, m.end_value, m.start_balance, m.end_balance, m.total_return,
       m.max_drawdown, m.volatility_sample_count].every(Number.isFinite) &&
     textOrNull(m.max_drawdown_peak_date) && textOrNull(m.max_drawdown_trough_date) &&
@@ -1222,11 +1233,11 @@ function validLabResult(r: PortfolioLabResult, payload: PortfolioLabPayload): bo
     r.weight_snapshots.every((p) => p && text(p.date) && p.weights &&
       typeof p.weights === "object" && !Array.isArray(p.weights) && Object.values(p.weights).every(Number.isFinite)) &&
     r.yearly.every((y) => y && Number.isInteger(y.year) && numberOrNull(y.return) &&
-      text(y.start_date) && text(y.end_date) && typeof y.partial === "boolean") &&
+      textOrNull(y.base_date) && text(y.start_date) && text(y.end_date) && typeof y.partial === "boolean") &&
     r.drawdown_episodes.every((e) => e && text(e.peak_date) && text(e.trough_date) &&
       textOrNull(e.recovery_date) && [e.max_drawdown, e.decline_days, e.underwater_days].every(Number.isFinite) &&
       typeof e.recovered === "boolean" && numberOrNull(e.recovery_days)) &&
-    (r.correlation === null || (!!r.correlation && validCorrelation(r.correlation)));
+    (r.correlation === null || (!!r.correlation && validCorrelation(r.correlation, payload.items.map((i) => i.code))));
 }
 
 export async function simulatePortfolioLab(payload: PortfolioLabPayload): Promise<PortfolioLabResult> {

@@ -107,7 +107,7 @@ function result(): PortfolioLabResult {
       peak_date: "2026-11-30", trough_date: "2026-12-01", max_drawdown: -0.01, decline_days: 1,
       recovered: false, recovery_days: null, recovery_date: null, underwater_days: 1, note: null,
     }],
-    yearly: [{ year: 2026, start_date: "2026-11-30", end_date: "2026-12-01", return: null, partial: true }],
+    yearly: [{ year: 2026, base_date: null, start_date: "2026-11-30", end_date: "2026-12-01", return: null, partial: true }],
     series: [{ date: "2026-11-30", value: 100000, normalized: 100 }, { date: "2026-12-01", value: 99000, normalized: 99 }],
     weight_snapshots: [],
     correlation: { codes: ["110022", "161725"], matrix: [[1, null], [null, 1]], sample_counts: [[1, 1], [1, 1]] },
@@ -131,14 +131,15 @@ describe("导出", () => {
     expect(Object.fromEntries(labSummary(r))["共同观测数"]).toContain("0 个");
     expect(labTables(r)[0].rows[0].slice(3, 5)).toEqual([0, 700]);
 
+    r.funds[1].observations_in_range = null;
     r.funds[1].status = "unavailable";
     r.funds[1].unavailable_reason = "净值数据获取失败";
     expect(Object.fromEntries(labSummary(r))).toMatchObject({
       共同区间: "未计算", 共同观测数: "未计算", 再平衡: "每月 · 未计算",
     });
-    for (const row of labTables(r)[0].rows) {
-      expect(row.slice(2, 5)).toEqual([700, "未计算", "未计算"]);
-    }
+    expect(labTables(r)[0].rows.map((row) => row.slice(2, 5))).toEqual([
+      [700, "未计算", "未计算"], ["未知", "未计算", "未计算"],
+    ]);
     const report = buildLabReport(r, now);
     expect(report).toContain("净值数据获取失败");
     expect(report).toContain("| 700 | 未计算 | 未计算 |");
@@ -206,8 +207,18 @@ describe("组合模拟接口", () => {
   it("422 提取中文原文，异常成功响应拒绝展示", async () => {
     respond({ detail: "权重合计有误" }, 422);
     await expect(simulatePortfolioLab(buildPayload(draft)!).catch((e) => apiErrorMessage(e))).resolves.toBe("权重合计有误");
+    const tampered = [
+      { ...result(), hypothetical_amount: 200000 },
+      { ...result(), funds: result().funds.map((f) => ({ ...f, target_weight: 0.5 })) },
+      { ...result(), funds: [{ ...result().funds[0], status: "unavailable" }, result().funds[1]] },
+      { ...result(), funds: [{ ...result().funds[0], status: "weird" }, result().funds[1]] },
+      { ...result(), correlation: { codes: ["110022", "999999"], matrix: [[1, 0], [0, 1]], sample_counts: [[3, 3], [3, 3]] } },
+      { ...result(), correlation: { codes: ["110022", "161725"], matrix: [[1, 1.2], [1.2, 1]], sample_counts: [[3, 3], [3, 3]] } },
+      { ...result(), correlation: { codes: ["110022", "161725"], matrix: [[1, 0], [0, 1]], sample_counts: [[3, -1], [-1, 3]] } },
+    ];
     for (const bad of [null, {}, { ...result(), funds: [] }, { ...result(), series: [] },
-      { ...result(), metrics: null }, { ...result(), correlation: { codes: ["1"], matrix: [], sample_counts: [] } }]) {
+      { ...result(), metrics: null }, { ...result(), correlation: { codes: ["1"], matrix: [], sample_counts: [] } },
+      ...tampered]) {
       respond(bad);
       await expect(simulatePortfolioLab(buildPayload(draft)!)).rejects.toThrow("结构异常");
     }

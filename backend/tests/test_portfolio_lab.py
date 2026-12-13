@@ -132,7 +132,8 @@ def test_extreme_ratios_do_not_produce_infinite_json_or_spurious_zero_correlatio
     b = _entry("B", [1, 2, 2, 2])
     result = _run([a, b], [0.5, 0.5])
     assert result["metrics"]["annualized_return"] is None
-    assert result["metrics"]["annualized_volatility"] is None
+    # 缩放后中间平方不溢出：可表示的极大波动率如实返回，不误报为空。
+    assert result["metrics"]["annualized_volatility"] == pytest.approx(5e299 * sqrt(84), rel=1e-6)
     assert result["correlation"]["matrix"] == [[1, 1], [1, 1]]
     large = _entry("A", [1e-300, 1e7, 1e7, 1e7])
     overflow = _run([large, b], [0.5, 0.5], amount=0.01)
@@ -161,7 +162,8 @@ def test_years_link_to_previous_close_and_sparse_values_are_not_daily():
     assert [row["return"] for row in result["yearly"]] == [0.1, 0.1, -0.1]
     assert [row["partial"] for row in result["yearly"]] == [True, False, True]
     assert result["yearly"][1] == {
-        "year": 2023, "return": 0.1, "start_date": days[2], "end_date": days[3], "partial": False,
+        "year": 2023, "return": 0.1, "base_date": days[1],
+        "start_date": days[2], "end_date": days[3], "partial": False,
     }
     span = (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days
     assert result["metrics"]["annualized_return"] == round(1.089 ** (365.25 / span) - 1, 4)
@@ -212,6 +214,11 @@ def test_unavailable_funds_block_the_entire_simulation_and_report_each_reason():
     assert result["series"] == [] and result["common_observations"] == 0
     assert result["funds"][2]["observations_total"] is None
     assert result["funds"][3]["observations_total"] == 1
+    # 取数失败时区间内观测数未知（None 不是 0）；单观测基金如实报 1；
+    # 未执行交集前共同/剔除数未计算，不能把其他基金报成全部被剔除。
+    assert [f["observations_in_range"] for f in result["funds"]] == [25, 25, None, 1]
+    assert all(f["observations_common"] is None and f["dropped_by_intersection"] is None
+               for f in result["funds"])
     assert all(f["contribution"] is None for f in result["funds"])
 
 
@@ -333,3 +340,56 @@ def test_api_full_history_index_survives_intersection_excluding_dividend(monkeyp
     definitions = "".join(result["definitions"])
     for concept in ("分红再投资", "假设金额", "申赎限制", "不构成买卖建议", "不预测未来"):
         assert concept in definitions
+
+
+def test_yearly_return_not_fabricated_across_missing_year_end():
+    days = ["2022-06-01", "2023-01-03", "2023-12-29", "2024-12-30"]
+    result = _run([_entry("A", [100, 150, 150, 165], days)], [1])
+    # 2022 年末次观测在 6 月：2023 年收益跨约 18 个月缺口，置空不冒充年度收益。
+    assert result["yearly"][1]["return"] is None and result["yearly"][1]["base_date"] is None
+    assert result["yearly"][1]["partial"] is False
+    assert result["yearly"][2]["return"] == 0.1 and result["yearly"][2]["base_date"] == "2023-12-29"
+
+
+def test_contributions_survive_extreme_round_trip_without_cancellation():
+    days = ["2024-01-31", "2024-02-01", "2024-02-02"]
+    entries = [_entry(code, [1, 2**60, 2], days) for code in ("A", "B")]
+    result = _run(entries, [0.5, 0.5], "monthly", amount=1)
+    assert result["metrics"]["total_return"] == 1
+    assert [f["contribution"] for f in result["funds"]] == [0.5, 0.5]
+
+
+def test_daily_return_overflow_nulls_volatility_and_correlation():
+    entries = [_entry(code, [1, 1e-310, 1, 1, 1]) for code in ("A", "B")]
+    result = _run(entries, [0.5, 0.5])
+    assert result["status"] == "ok"
+    # 反弹步进收益溢出为 inf：不删样本后给出有限波动率/相关性。
+    assert result["metrics"]["annualized_volatility"] is None
+    assert result["correlation"]["matrix"] == [[None, None], [None, None]]
+
+
+def test_tiny_amount_and_share_underflow_are_rejected_honestly():
+    entries = [_entry(code, [100, 200]) for code in ("A", "B")]
+    with pytest.raises(ValueError, match="0.01"):
+        _run(entries, [0.5, 0.5], amount=5e-324)
+    assert _run(entries, [0.5, 0.5], amount=0.01)["metrics"]["total_return"] == 1
+    # 极小权重对应的份额下溢为 0 时不能把组合算成现金。
+    skewed = [_entry("A", [1e30, 2e30]), _entry("B", [100, 100])]
+    result = _run(skewed, [1e-300, 1.0])
+    assert result["status"] == "not_comparable" and "下溢" in result["reason"]
+
+
+def test_bad_index_values_report_unavailable_not_crash():
+    bad = _entry("A", [100, "bad", 110])
+    result = _run([bad, _entry("B", [100, 101, 102])], [0.5, 0.5])
+    assert result["status"] == "not_comparable" and "结构异常" in result["reason"]
+
+
+def test_api_internal_value_error_is_not_mislabeled_as_bad_input(monkeypatch):
+    monkeypatch.setattr(fund_service, "list_all", lambda: [])
+    def boom(code, name):
+        raise ValueError("内部细节不应回显")
+    monkeypatch.setattr(comparison_service, "_load_entry", boom)
+    response = TestClient(app, raise_server_exceptions=False).post(URL, json={"items": ITEMS})
+    assert response.status_code == 500
+    assert "内部细节" not in response.text
