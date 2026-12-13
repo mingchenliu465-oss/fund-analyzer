@@ -32,7 +32,7 @@ DEFINITIONS = (
     "波动率和相关性均剔除跨缺口的多日收益，包括任一基金有中间观测日被交集剔除的步进。"
     "年化波动率为组合单日收益样本标准差（ddof=1）乘以 √252，volatility_sample_count 少于 2 时为空。",
     "相关性为基金单日收益的 Pearson 相关系数，样本数见 sample_counts。少于 3 个样本或零方差（含浮点误差范围内）时为空，历史相关性不代表未来对冲效果。"
-    "有效单日收益超出可表示范围时，波动率及涉及该基金的相关性为空，不删除极端样本后继续给出看似有效的指标。",
+    "组合单日收益超出可表示范围时波动率为空，单只基金日收益溢出时涉及该基金的相关性为空，不删除极端样本后继续给出看似有效的指标。",
     "最大回撤和峰谷日期取自同一组合价值序列的最深回撤，最多列出三个回撤事件。",
     "年度起止日期为年内首末共同观测日，base_date 为收益基数日。收益以上年 12 月的末次共同观测价值为基数，"
     "首年用组合首日。上年末次观测不在 12 月、首年只有一个观测或缺上年基数时收益为空，不把跨缺口收益算作年度收益。"
@@ -141,13 +141,17 @@ def _path(common: pd.DataFrame, weights: list[float], rebalance: str, amount: fl
     for end in sorted(changes | {len(common) - 1}):
         initial = target * values[start]
         shares = initial / levels[start]
-        if (initial <= 0).any() or (shares <= 0).any() or not np.isfinite(shares).all():
+        min_normal = 2.2250738585072014e-308
+        if (initial <= 0).any() or (shares < min_normal).any() or not np.isfinite(shares).all():
             raise ValueError("份额计算下溢或溢出，无法可靠模拟")
         # 不改用户权重。保留分配差额，避免再平衡本身增减组合价值。
         balance = values[start] - math.fsum(initial)
         positions = levels[start + 1:end + 1] * shares
         values[start + 1:end + 1] = positions.sum(axis=1) + balance
         final = positions[-1]
+        if (final < min_normal).any():
+            # 持仓价值落入次正规数区间时精度已严重损失，继续调仓会算出虚假收益。
+            raise ValueError("持仓价值下溢，无法可靠模拟")
         for i in range(len(target)):
             # 不先做 final-initial：极端涨跌后相减会灾难性消减，
             # 保留正负现金项用 fsum 稳定求和，舍入前贡献和才等于总收益。
@@ -291,7 +295,7 @@ def simulate_cleaned(
         "requested_end_date": as_of.isoformat(),
         "common_start_date": None,
         "common_end_date": None,
-        "common_observations": 0,
+        "common_observations": None,
         "min_common_observations": min_common,
         "rebalance": rebalance,
         "rebalance_dates": [],

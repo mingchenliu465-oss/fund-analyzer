@@ -211,7 +211,7 @@ def test_unavailable_funds_block_the_entire_simulation_and_report_each_reason():
     assert result["status"] == "not_comparable"
     assert "000003：净值数据获取失败" in result["reason"] and "000004：有效净值观测不足" in result["reason"]
     assert result["metrics"] is result["correlation"] is None
-    assert result["series"] == [] and result["common_observations"] == 0
+    assert result["series"] == [] and result["common_observations"] is None  # 未执行交集，未计算不是 0
     assert result["funds"][2]["observations_total"] is None
     assert result["funds"][3]["observations_total"] == 1
     # 取数失败时区间内观测数未知（None 不是 0）；单观测基金如实报 1；
@@ -393,3 +393,10 @@ def test_api_internal_value_error_is_not_mislabeled_as_bad_input(monkeypatch):
     response = TestClient(app, raise_server_exceptions=False).post(URL, json={"items": ITEMS})
     assert response.status_code == 500
     assert "内部细节" not in response.text
+
+
+def test_subnormal_position_value_is_rejected_not_rebalanced_into_fake_return():
+    days = ["2024-01-31", "2024-02-01", "2024-03-01"]
+    entries = [_entry(code, [1, 1.5e-323, 1], days) for code in ("A", "B")]
+    result = _run(entries, [0.5, 0.5], "monthly", amount=1)
+    assert result["status"] == "not_comparable" and "下溢" in result["reason"]

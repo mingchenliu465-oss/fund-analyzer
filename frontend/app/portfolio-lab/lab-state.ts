@@ -24,6 +24,7 @@ type LabAction =
   | { type: "navigate"; search: string }
   | { type: "edit"; changes: Partial<LabDraft> }
   | { type: "run"; submitted: Submission }
+  | { type: "runAddressFailed" }
   | { type: "copy"; version: number }
   | { type: "copied"; version: number; message: string; manualLink?: string };
 
@@ -44,6 +45,8 @@ export function labReducer(state: LabState, action: LabAction): LabState {
         ...state, submitted: action.submitted, warnings: [], ...idleCopy,
         pendingSearch: action.submitted.searchKey === state.search ? null : action.submitted.searchKey,
       };
+    case "runAddressFailed":
+      return { ...state, pendingSearch: null };
     case "copy":
       return { ...state, copyVersion: action.version, copyState: "", manualLink: "" };
     case "copied":
@@ -56,8 +59,9 @@ export async function copyLabLink(submitted: Submission, version: number, dispat
   dispatch({ type: "copy", version });
   // 只分享白名单参数重建的规范链接；剪贴板失败时把同一条链接给用户手动复制，
   // 不让用户复制可能夹带无关参数/fragment 的地址栏。
-  const url = new URL(submitted.path, window.location.origin).href;
+  let url = submitted.path;
   try {
+    url = new URL(submitted.path, window.location.origin).href;
     await navigator.clipboard.writeText(url);
     dispatch({ type: "copied", version, message: "链接已复制" });
   } catch {

@@ -41,11 +41,15 @@ function isRebalance(value: unknown): value is PortfolioLabRebalance {
 const MAX_DECIMAL_LENGTH = 24;
 
 // 十进制文本转定点整数，避免浮点舍入把越界值判成边界内（如 99.8999999999999%）。
-function decimalScaled(value: string): { units: bigint; scale: number } | null {
+function decimalScaled(value: string, allowExponent = false): { units: bigint; scale: number } | null {
   if (typeof value !== "string" || value.length > MAX_DECIMAL_LENGTH ||
-      !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null;
-  const [integer, fraction = ""] = value.split(".");
-  return { units: BigInt((integer || "0") + fraction), scale: fraction.length };
+      !(allowExponent ? /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/ : /^(?:\d+(?:\.\d*)?|\.\d+)$/).test(value)) return null;
+  const [mantissa, exponentText] = value.split("e");
+  const [integer, fraction = ""] = mantissa.split(".");
+  const exponent = exponentText ? Number(exponentText) : 0;
+  const units = BigInt((integer || "0") + fraction);
+  const scale = fraction.length - exponent;
+  return scale >= 0 ? { units, scale } : { units: units * BigInt(10) ** BigInt(-scale), scale: 0 };
 }
 
 function formatScaled(units: bigint, scale: number): string {
@@ -86,7 +90,17 @@ export function validateWeights(items: LabDraft["items"]) {
   const total = Number(formatScaled(totalUnits, scale));
   const difference = Number(formatScaled(differenceUnits, scale));
   // 容差判定与展示同源十进制精确值：99.9/100.1 边界内放行，越界一分不放行。
-  const withinTolerance = (differenceUnits < BigInt(0) ? -differenceUnits : differenceUnits) * BigInt(10) <= unit;
+  let withinTolerance = (differenceUnits < BigInt(0) ? -differenceUnits : differenceUnits) * BigInt(10) <= unit;
+  if (withinTolerance && items.every(validItem)) {
+    // 提交的是 float，后端按 Decimal(str(weight)) 校验；文本精确在边界内、
+    // float 转换后越界的输入在这里先拦下，避免前端放行后端 422。
+    const weights = items.map((item) => decimalScaled(String(percentToWeight(item.percent)), true)!);
+    const wScale = Math.max(0, ...weights.map((w) => w.scale));
+    const wUnit = BigInt(10) ** BigInt(wScale);
+    const wTotal = weights.reduce((sum, w) => sum + w.units * BigInt(10) ** BigInt(wScale - w.scale), BigInt(0));
+    const wDiff = wTotal - wUnit;
+    withinTolerance = (wDiff < BigInt(0) ? -wDiff : wDiff) * BigInt(1000) <= wUnit;
+  }
   let error = "";
   if (items.length < 2 || items.length > MAX_FUNDS) error = "请选择 2–6 只基金";
   else if (!items.every(validItem)) error = "基金代码须为 6 位数字，每只基金权重须大于 0";
@@ -175,6 +189,29 @@ export function serializeScenarios(scenarios: LabScenario[]): string {
   return JSON.stringify(scenarios.map(scenarioFields));
 }
 
+// 旧版本保存、现行规则下无法解析的记录：写入新情景时原样保留，不静默永久删除。
+export function preservedScenarioRecords(raw: string | null): unknown[] {
+  if (raw === null) return [];
+  try {
+    const records = JSON.parse(raw);
+    if (!Array.isArray(records)) return [];
+    const seen = new Set<string>();
+    return records.filter((record) => {
+      const parsed = parseScenarios(JSON.stringify([record])).scenarios;
+      if (!parsed.length) return true;
+      if (seen.has(parsed[0].name)) return true;
+      seen.add(parsed[0].name);
+      return false;
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function serializeScenariosPreserving(scenarios: LabScenario[], raw: string | null): string {
+  return JSON.stringify([...scenarios.map(scenarioFields), ...preservedScenarioRecords(raw)]);
+}
+
 export function parseScenarios(raw: string | null) {
   const scenarios: LabScenario[] = [];
   if (raw === null) return { scenarios, corrupt: false };
@@ -214,7 +251,7 @@ export function labSummary(r: PortfolioLabResult) {
   const rebalances = r.status !== "ok" ? "未计算" : `${r.rebalance_dates.length} 次`;
   return [
     ["共同区间", skipped ? "未计算" : interval],
-    ["共同观测数", skipped ? "未计算" : `${r.common_observations} 个（至少需 ${r.min_common_observations} 个）`],
+    ["共同观测数", skipped || r.common_observations === null ? "未计算" : `${r.common_observations} 个（至少需 ${r.min_common_observations} 个）`],
     [`请求区间（${rangeLabel(r.requested_range)}）`, `${r.requested_start_date ?? "不限起点"} 至 ${r.requested_end_date}`],
     ["再平衡", `${REBALANCE[r.rebalance]} · ${rebalances}`],
   ];

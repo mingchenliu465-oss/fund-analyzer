@@ -143,7 +143,8 @@ function LabInner() {
     try {
       window.history.replaceState(null, "", submission.path);
     } catch {
-      // 地址写入失败不阻断模拟；分享链接仍可通过复制按钮取得。
+      // 地址写入失败不阻断模拟；清掉待导航状态，分享链接仍可通过复制按钮取得。
+      dispatch({ type: "runAddressFailed" });
     }
     if (submitted) void simulation.refetch();
   }
@@ -204,7 +205,7 @@ function LabInner() {
                   <p className={`${hint} tabular-nums`}>{code}</p>
                 </div>
                 <label className="flex min-h-11 w-28 items-center gap-1 rounded-xl border border-border px-2 text-sm focus-within:border-accent">
-                  <input aria-label={`${code} 假设权重（%）`} inputMode="decimal" placeholder="权重" maxLength={24}
+                  <input aria-label={`${code} 假设权重（%）`} inputMode="decimal" placeholder="权重"
                     className="min-w-0 flex-1 text-right tabular-nums outline-none" value={percent}
                     onChange={(e) => edit({ items: items.map((i) => i.code === code ? { code, percent: e.target.value } : i) })} />
                   %
@@ -242,7 +243,7 @@ function LabInner() {
             </select>
           </label>
           <label>假设金额（元）
-            <input className={`${field} mt-1.5 tabular-nums aria-invalid:border-warning`} inputMode="decimal" maxLength={24}
+            <input className={`${field} mt-1.5 tabular-nums aria-invalid:border-warning`} inputMode="decimal"
               aria-invalid={!validAmount(draft.amount)}
               value={draft.amount} onChange={(e) => edit({ amount: e.target.value })} />
             <span className={hint}>{!validAmount(draft.amount) && "金额无效。"}请输入 0.01 至 10 亿元的金额。</span>

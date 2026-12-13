@@ -1158,13 +1158,14 @@ export interface PortfolioLabCorrelation {
   sample_counts: number[][];
 }
 
-export interface PortfolioLabResult extends Omit<ComparisonResult, "funds"> {
+export interface PortfolioLabResult extends Omit<ComparisonResult, "funds" | "common_observations"> {
   rebalance: PortfolioLabRebalance;
   rebalance_dates: string[];
   hypothetical_amount: number;
   funds: PortfolioLabFund[];
   metrics: PortfolioLabMetrics | null;
   drawdown_episodes: DrawdownEpisode[];
+  common_observations: number | null;
   yearly: {
     year: number;
     return: number | null;
@@ -1187,9 +1188,15 @@ function validCorrelation(c: PortfolioLabCorrelation, expected: string[]): boole
     codes.every((code, i) =>
       typeof code === "string" &&
       Array.isArray(matrix[i]) && matrix[i].length === codes.length &&
-      matrix[i].every((v) => v === null || (Number.isFinite(v) && v >= -1 && v <= 1)) &&
       Array.isArray(counts[i]) && counts[i].length === codes.length &&
-      counts[i].every((v) => Number.isInteger(v) && v >= 0)
+      counts[i].every((v) => Number.isInteger(v) && v >= 0) &&
+      matrix[i].every((v, j) => {
+        if (v === null) return true;
+        // 系数须在 [-1,1]、矩阵对称、对角线为 1，且样本数至少 3 才可能算出。
+        return Number.isFinite(v) && v >= -1 && v <= 1 && counts[i][j] >= 3 &&
+          matrix[j][i] !== null && Math.abs(matrix[j][i]! - v) <= 1e-6 &&
+          (i !== j || v === 1);
+      })
     );
 }
 
@@ -1213,15 +1220,22 @@ function validLabResult(r: PortfolioLabResult, payload: PortfolioLabPayload): bo
       !Array.isArray(r.weight_snapshots) || !Array.isArray(r.series) ||
       !text(r.requested_end_date) || !textOrNull(r.requested_start_date) ||
       !textOrNull(r.common_start_date) || !textOrNull(r.common_end_date) ||
-      !Number.isFinite(r.common_observations) || !Number.isFinite(r.min_common_observations) ||
+      !countOrNull(r.common_observations) || !Number.isFinite(r.min_common_observations) ||
       !Number.isFinite(r.hypothetical_amount) || !text(r.generated_at) ||
       r.requested_range !== payload.range || r.rebalance !== payload.rebalance) return false;
 
   if (r.status === "not_comparable") {
-    return typeof r.reason === "string" && r.metrics === null && !r.series.length && r.correlation === null;
+    return typeof r.reason === "string" && r.metrics === null && !r.series.length &&
+      r.correlation === null && !r.yearly.length && !r.drawdown_episodes.length &&
+      !r.rebalance_dates.length;
   }
   const m = r.metrics;
-  return r.status === "ok" && !!m && r.funds.every((f) => f.status === "available") &&
+  return r.status === "ok" && !!m && r.correlation !== null &&
+    Number.isInteger(r.common_observations) &&
+    Math.abs(m.start_value - payload.hypothetical_amount) <= 0.005 + 1e-9 &&
+    r.funds.every((f) => f.status === "available" && f.unavailable_reason === null &&
+      f.observations_common !== null && f.dropped_by_intersection !== null &&
+      f.start_weight === f.target_weight) &&
     [m.start_value, m.end_value, m.start_balance, m.end_balance, m.total_return,
       m.max_drawdown, m.volatility_sample_count].every(Number.isFinite) &&
     textOrNull(m.max_drawdown_peak_date) && textOrNull(m.max_drawdown_trough_date) &&

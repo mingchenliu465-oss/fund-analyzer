@@ -4,7 +4,7 @@ import { useState, useSyncExternalStore } from "react";
 import { Bookmark, Trash2 } from "lucide-react";
 import { rangeLabel } from "../workbench/workbench-logic";
 import {
-  parseScenarios, serializeScenarios, REBALANCE, type LabDraft, type LabScenario,
+  parseScenarios, serializeScenariosPreserving, REBALANCE, type LabDraft, type LabScenario,
 } from "./lab-logic";
 
 const KEY = "fund-analyzer:portfolio-lab:v1";
@@ -41,6 +41,7 @@ export function Scenarios({ draft, valid, onLoad }: {
   // 静默删掉另一标签页刚保存的情景；有 Web Locks 时再串行化读改写。
   async function write(
     mutate: (fresh: LabScenario[]) => LabScenario[] | null, success: string, conflict: string,
+    clearNameIfUnchanged?: string,
   ) {
     const apply = () => {
       const latest = read();
@@ -50,10 +51,13 @@ export function Scenarios({ draft, valid, onLoad }: {
         setMessage(conflict);
         return;
       }
-      window.localStorage.setItem(KEY, serializeScenarios(next));
+      window.localStorage.setItem(KEY, serializeScenariosPreserving(next, latest));
       window.dispatchEvent(new Event(KEY));
       setMessage(success);
-      setName("");
+      // 异步锁等待期间用户可能已输入新名称，只清掉提交时那一份。
+      if (clearNameIfUnchanged !== undefined) {
+        setName((prev) => prev === clearNameIfUnchanged ? "" : prev);
+      }
     };
     try {
       if (navigator.locks) await navigator.locks.request(KEY, async () => apply());
@@ -79,7 +83,7 @@ export function Scenarios({ draft, valid, onLoad }: {
           const scenarioName = name.trim();
           void write(
             (fresh) => fresh.some((s) => s.name === scenarioName) ? null : [...fresh, { ...draft, name: scenarioName }],
-            "情景已保存。", "名称已存在（可能刚在其他标签页保存），请换一个名称。",
+            "情景已保存。", "名称已存在（可能刚在其他标签页保存），请换一个名称。", name,
           );
         }
       }}>

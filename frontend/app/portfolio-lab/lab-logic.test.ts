@@ -110,7 +110,7 @@ function result(): PortfolioLabResult {
     yearly: [{ year: 2026, base_date: null, start_date: "2026-11-30", end_date: "2026-12-01", return: null, partial: true }],
     series: [{ date: "2026-11-30", value: 100000, normalized: 100 }, { date: "2026-12-01", value: 99000, normalized: 99 }],
     weight_snapshots: [],
-    correlation: { codes: ["110022", "161725"], matrix: [[1, null], [null, 1]], sample_counts: [[1, 1], [1, 1]] },
+    correlation: { codes: ["110022", "161725"], matrix: [[1, null], [null, 1]], sample_counts: [[3, 1], [1, 3]] },
     definitions: ["口径原文。", "![示例](x)"],
   };
 }
@@ -185,7 +185,7 @@ describe("组合模拟接口", () => {
     await expect(simulatePortfolioLab(buildPayload(draft)!)).resolves.toEqual(r);
     expect(mock).toHaveBeenCalledWith(expect.stringContaining("/api/portfolio-lab/simulate"),
       expect.objectContaining({ method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }));
-    const unavailable = { ...r, status: "not_comparable", reason: "共同观测不足", metrics: null, series: [], correlation: null };
+    const unavailable = { ...r, status: "not_comparable", reason: "共同观测不足", metrics: null, series: [], correlation: null, yearly: [], drawdown_episodes: [], rebalance_dates: [], common_observations: null };
     respond(unavailable);
     const data = await simulatePortfolioLab(buildPayload(draft)!);
     expect(data.reason).toBe(unavailable.reason);
@@ -261,5 +261,26 @@ describe("复审边界", () => {
       manualLink: `https://example.test/portfolio-lab${link}`,
     });
     vi.unstubAllGlobals();
+  });
+});
+
+
+describe("复审第二轮", () => {
+  it("文本精确在边界内但 float 转换后越界的权重被拦下", () => {
+    const items = [
+      { code: "110022", percent: "60.000000000000004" },
+      { code: "161725", percent: "40.099999999999996" },
+    ];
+    expect(validateWeights(items).error).toContain("± 0.1");
+    expect(buildPayload({ ...draft, items })).toBeNull();
+  });
+
+  it("旧版无法解析的情景记录在写入时保留", async () => {
+    const { preservedScenarioRecords, serializeScenariosPreserving } = await import("./lab-logic");
+    const legacy = { ...scenario, name: "旧情景", amount: "0.005" };
+    const raw = JSON.stringify([scenario, legacy]);
+    expect(preservedScenarioRecords(raw)).toEqual([legacy]);
+    const written = JSON.parse(serializeScenariosPreserving([scenario], raw));
+    expect(written).toEqual([scenario, legacy]);
   });
 });
