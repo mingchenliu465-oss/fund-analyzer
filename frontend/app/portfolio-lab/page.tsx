@@ -13,7 +13,7 @@ import {
 } from "@/services/fund";
 import { formatGeneratedAt, RANGE_OPTIONS } from "../workbench/workbench-logic";
 import {
-  buildLabCsv, buildLabReport, DISCLAIMER, equalWeights, hasUnavailableFund,
+  buildLabCsv, buildLabReport, DISCLAIMER, equalWeights,
   labFilename, labMetrics, labSummary, labTables, MAX_FUNDS, money,
   REBALANCE, validAmount, validateWeights, type LabDraft, type LabTable,
 } from "./lab-logic";
@@ -33,6 +33,8 @@ function FundSearch({ items, onAdd }: {
   const [query, setQuery] = useState("");
   const [term, setTerm] = useState("");
   const [open, setOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const suppressFocusOpen = useRef(false);
   useEffect(() => {
     const timer = setTimeout(() => setTerm(query.trim()), 250);
     return () => clearTimeout(timer);
@@ -48,11 +50,24 @@ function FundSearch({ items, onAdd }: {
   return (
     <div className="relative" onBlur={(e) => {
       if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
-    }} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}>
+    }} onKeyDown={(e) => {
+      if (e.key !== "Escape" || !open || e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      setOpen(false);
+      if (document.activeElement !== inputRef.current) {
+        suppressFocusOpen.current = true;
+        inputRef.current?.focus();
+      }
+    }}>
       <Search size={17} className="absolute left-3 top-3.5 text-muted-foreground" />
-      <input className={`${field} pl-10`} type="search" aria-label="搜索基金名称或代码添加"
+      <input ref={inputRef} className={`${field} pl-10`} type="search" aria-label="搜索基金名称或代码添加"
         placeholder={full ? "已选满 6 只，移除后可再添加" : "搜索基金名称或代码添加"}
-        value={query} disabled={full} onFocus={() => setOpen(true)}
+        value={query} disabled={full}
+        onFocus={() => {
+          if (suppressFocusOpen.current) { suppressFocusOpen.current = false; return; }
+          setOpen(true);
+        }}
+        onClick={() => { suppressFocusOpen.current = false; setOpen(true); }}
         onChange={(e) => { setQuery(e.target.value); setOpen(true); }} />
       {active && (
         <div className="absolute z-20 mt-1 max-h-72 w-full overflow-y-auto rounded-xl border border-border bg-background p-2 text-sm shadow-lg">

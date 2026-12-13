@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -158,6 +158,8 @@ function Loading({ label }: { label: string }) {
 function FundSearch() {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const suppressFocusOpen = useRef(false);
   const { suggestions, searchError, isSearching, isRetryingSearch, retrySearch } =
     useFundSearch(query, 6);
   const term = query.trim();
@@ -170,19 +172,39 @@ function FundSearch() {
         if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") setOpen(false);
+        // Esc 只关面板：阻止 type=search 的默认清空，输入法组词中不接管；
+        // 焦点在结果/重试按钮上时送回输入框，避免面板卸载后焦点丢失，
+        // 且这次聚焦不重新打开面板（再次点击输入框可重开）。
+        if (event.key !== "Escape" || !open || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        setOpen(false);
+        if (document.activeElement !== inputRef.current) {
+          suppressFocusOpen.current = true;
+          inputRef.current?.focus();
+        }
       }}
       onSubmit={(event) => event.preventDefault()}
     >
       <Search className="pointer-events-none absolute left-0 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
       <input
+        ref={inputRef}
         type="search"
         aria-label="搜索基金代码或名称"
         value={query}
         autoComplete="off"
         placeholder="输入基金代码 / 名称，例如 000001 或 华夏成长"
         className="h-11 w-full border-0 border-b border-border bg-transparent pl-6 text-base shadow-none outline-none placeholder:text-muted-foreground/60 focus:border-foreground sm:text-sm"
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          if (suppressFocusOpen.current) {
+            suppressFocusOpen.current = false;
+            return;
+          }
+          setOpen(true);
+        }}
+        onClick={() => {
+          suppressFocusOpen.current = false;
+          setOpen(true);
+        }}
         onChange={(event) => {
           setQuery(event.target.value);
           setOpen(true);
@@ -392,12 +414,13 @@ export default function HomePage() {
               );
               const cellClass =
                 "bg-background px-3 py-3 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/20";
-              // code 为空（服务层回填也无此指数）时不渲染链接，避免链到 /market/。
-              return item.code ? (
+              // code 为空/纯空白（服务层回填也无此指数）时不渲染链接，避免链到 /market/。
+              const code = item.code?.trim();
+              return code ? (
                 <Link
-                  key={item.code}
+                  key={code}
                   prefetch={false}
-                  href={`/market/${item.code}`}
+                  href={`/market/${code}`}
                   aria-label={`查看${item.name}市场详情`}
                   className={cellClass}
                 >

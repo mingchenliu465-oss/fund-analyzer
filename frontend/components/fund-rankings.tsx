@@ -81,9 +81,9 @@ export function FundRankings({ funds }: FundRankingsProps) {
               <td className="hidden whitespace-nowrap px-3 py-2.5 text-muted-foreground sm:table-cell">{fund.type ?? "—"}</td>
               <td
                 className={`whitespace-nowrap py-2.5 text-right font-medium tabular-nums sm:px-3 ${
-                  ret == null
+                  ret == null || ret === 0
                     ? "text-muted-foreground"
-                    : ret >= 0
+                    : ret > 0
                       ? "text-positive"
                       : "text-negative"
                 }`}
