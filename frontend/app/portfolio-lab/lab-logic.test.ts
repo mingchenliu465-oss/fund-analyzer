@@ -224,3 +224,42 @@ describe("组合模拟接口", () => {
     }
   });
 });
+
+describe("复审边界", () => {
+  it("权重容差按十进制精确判定，越界不被舍入放行", async () => {
+    const { validAmount } = await import("./lab-logic");
+    for (const percent of ["39.8999999999999", "40.1000000000001"]) {
+      const items = [draft.items[0], { code: "000001", percent }];
+      expect(validateWeights(items).error).toContain("± 0.1");
+      expect(buildPayload({ ...draft, items })).toBeNull();
+    }
+    expect(validateWeights([draft.items[0], { code: "000001", percent: "39.9" }]).error).toBe("");
+    // 金额上下限按十进制文本比较，浮点吞不掉超限尾数
+    expect(validAmount("1000000000")).toBe(true);
+    expect(validAmount("1000000000.00000001")).toBe(false);
+    expect(validAmount("0.01")).toBe(true);
+    expect(validAmount("0.009")).toBe(false);
+    expect(validAmount("0".repeat(30) + "1")).toBe(false);
+    expect(buildPayload({ ...draft, amount: "0.001" })).toBeNull();
+  });
+
+  it("超长分享链接整组忽略，不自动运行", () => {
+    const parsed = parseLabParams(`?items=110022:60,161725:40&note=${"x".repeat(5000)}`);
+    expect(parsed.autoRun).toBe(false);
+    expect(parsed.draft.items).toEqual([]);
+    expect(parsed.warnings[0]).toContain("过长");
+  });
+
+  it("剪贴板失败时给出规范链接手动复制，不夹带地址栏参数", async () => {
+    const { copyLabLink, labSubmission } = await import("./lab-state");
+    vi.stubGlobal("window", { location: { origin: "https://example.test" } });
+    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn(async () => { throw new Error("denied"); }) } });
+    const actions: unknown[] = [];
+    await copyLabLink(labSubmission(draft)!, 1, (a) => actions.push(a));
+    expect(actions[1]).toMatchObject({
+      type: "copied",
+      manualLink: `https://example.test/portfolio-lab${link}`,
+    });
+    vi.unstubAllGlobals();
+  });
+});

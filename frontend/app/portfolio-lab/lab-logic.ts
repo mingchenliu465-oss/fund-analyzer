@@ -37,13 +37,34 @@ function isRebalance(value: unknown): value is PortfolioLabRebalance {
   return typeof value === "string" && Object.hasOwn(REBALANCE, value);
 }
 
+// 数字字段限长：防超长粘贴拖慢校验、撑爆分享链接。金额/权重正常输入远短于此。
+const MAX_DECIMAL_LENGTH = 24;
+
+// 十进制文本转定点整数，避免浮点舍入把越界值判成边界内（如 99.8999999999999%）。
+function decimalScaled(value: string): { units: bigint; scale: number } | null {
+  if (typeof value !== "string" || value.length > MAX_DECIMAL_LENGTH ||
+      !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null;
+  const [integer, fraction = ""] = value.split(".");
+  return { units: BigInt((integer || "0") + fraction), scale: fraction.length };
+}
+
+function formatScaled(units: bigint, scale: number): string {
+  const sign = units < BigInt(0) ? "-" : "";
+  const digits = (units < BigInt(0) ? -units : units).toString().padStart(scale + 1, "0");
+  return scale ? `${sign}${digits.slice(0, -scale)}.${digits.slice(-scale)}` : `${sign}${digits}`;
+}
+
 function positiveDecimal(value: string) {
-  return typeof value === "string" && /^(?:\d+\.?\d*|\.\d+)$/.test(value) &&
-    Number.isFinite(Number(value)) && Number(value) > 0;
+  const parsed = decimalScaled(value);
+  return !!parsed && parsed.units > BigInt(0);
 }
 
 export function validAmount(value: string) {
-  return positiveDecimal(value) && Number(value) <= 1e9;
+  const parsed = decimalScaled(value);
+  if (!parsed) return false;
+  const unit = BigInt(10) ** BigInt(parsed.scale);
+  // 0.01 至 10 亿元，全部在十进制文本上比较，1000000000.00000001 不会被浮点吞掉。
+  return parsed.units * BigInt(100) >= unit && parsed.units <= BigInt(1000000000) * unit;
 }
 
 // 在十进制文本上移位后只转一次数值，避免 39.9 / 100 低于 0.399。
@@ -57,17 +78,21 @@ function validItem(item: LabDraft["items"][number]) {
 }
 
 export function validateWeights(items: LabDraft["items"]) {
-  const total = items.reduce((sum, item) =>
-    sum + (positiveDecimal(item.percent) ? Number(item.percent) : 0), 0);
-  // 消除 99.9、100.1 边界上的浮点误差，不改动请求权重。
-  const difference = Number((total - 100).toFixed(12));
-  const withinTolerance = Math.abs(difference) <= 0.1;
+  const parts = items.map((item) => decimalScaled(item.percent)).filter((part) => part && part.units > BigInt(0));
+  const scale = Math.max(0, ...parts.map((part) => part!.scale));
+  const unit = BigInt(10) ** BigInt(scale);
+  const totalUnits = parts.reduce((sum, part) => sum + part!.units * BigInt(10) ** BigInt(scale - part!.scale), BigInt(0));
+  const differenceUnits = totalUnits - BigInt(100) * unit;
+  const total = Number(formatScaled(totalUnits, scale));
+  const difference = Number(formatScaled(differenceUnits, scale));
+  // 容差判定与展示同源十进制精确值：99.9/100.1 边界内放行，越界一分不放行。
+  const withinTolerance = (differenceUnits < BigInt(0) ? -differenceUnits : differenceUnits) * BigInt(10) <= unit;
   let error = "";
   if (items.length < 2 || items.length > MAX_FUNDS) error = "请选择 2–6 只基金";
   else if (!items.every(validItem)) error = "基金代码须为 6 位数字，每只基金权重须大于 0";
   else if (new Set(items.map((item) => item.code)).size !== items.length) error = "基金代码不能重复";
   else if (!withinTolerance) error = "权重合计须在 100% ± 0.1 个百分点内";
-  return { total: Number(total.toFixed(12)), difference, error };
+  return { total, difference, error };
 }
 
 export function buildPayload(draft: LabDraft): PortfolioLabPayload | null {
@@ -96,6 +121,13 @@ export function buildLabSearch({ items, range, rebalance, amount }: LabDraft): s
 }
 
 export function parseLabParams(search: string) {
+  if (search.length > 4096) {
+    return {
+      draft: { items: [], range: DEFAULT_RANGE, rebalance: "none", amount: "100000" } as LabDraft,
+      warnings: ["分享链接过长，已忽略全部参数"],
+      autoRun: false,
+    };
+  }
   const params = new URLSearchParams(search);
   const warnings: string[] = [];
   const items: LabDraft["items"] = [];
@@ -150,7 +182,7 @@ export function parseScenarios(raw: string | null) {
     const records = JSON.parse(raw);
     if (!Array.isArray(records)) return { scenarios, corrupt: true };
     for (const record of records) {
-      if (typeof record?.name !== "string" || !record.name.trim() ||
+      if (typeof record?.name !== "string" || !record.name.trim() || record.name.trim().length > 100 ||
           scenarios.some((s) => s.name === record.name.trim()) ||
           !Array.isArray(record.items) || record.items.length > MAX_FUNDS ||
           !record.items.every(validItem) || !buildPayload(record)) continue;

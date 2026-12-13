@@ -9,7 +9,7 @@ export function labSubmission(draft: LabDraft) {
 }
 
 type Submission = NonNullable<ReturnType<typeof labSubmission>>;
-const idleCopy = { copyVersion: null as number | null, copyState: "" };
+const idleCopy = { copyVersion: null as number | null, copyState: "", manualLink: "" };
 
 export function labFromSearch(search: string) {
   const { draft, warnings, autoRun } = parseLabParams(search);
@@ -25,7 +25,7 @@ type LabAction =
   | { type: "edit"; changes: Partial<LabDraft> }
   | { type: "run"; submitted: Submission }
   | { type: "copy"; version: number }
-  | { type: "copied"; version: number; message: string };
+  | { type: "copied"; version: number; message: string; manualLink?: string };
 
 type LabState = ReturnType<typeof labFromSearch>;
 
@@ -45,18 +45,22 @@ export function labReducer(state: LabState, action: LabAction): LabState {
         pendingSearch: action.submitted.searchKey === state.search ? null : action.submitted.searchKey,
       };
     case "copy":
-      return { ...state, copyVersion: action.version, copyState: "" };
+      return { ...state, copyVersion: action.version, copyState: "", manualLink: "" };
     case "copied":
-      return action.version === state.copyVersion ? { ...state, copyState: action.message } : state;
+      return action.version === state.copyVersion
+        ? { ...state, copyState: action.message, manualLink: action.manualLink ?? "" } : state;
   }
 }
 
 export async function copyLabLink(submitted: Submission, version: number, dispatch: (action: LabAction) => void) {
   dispatch({ type: "copy", version });
+  // 只分享白名单参数重建的规范链接；剪贴板失败时把同一条链接给用户手动复制，
+  // 不让用户复制可能夹带无关参数/fragment 的地址栏。
+  const url = new URL(submitted.path, window.location.origin).href;
   try {
-    await navigator.clipboard.writeText(new URL(submitted.path, window.location.origin).href);
+    await navigator.clipboard.writeText(url);
     dispatch({ type: "copied", version, message: "链接已复制" });
   } catch {
-    dispatch({ type: "copied", version, message: "请手动复制地址栏链接" });
+    dispatch({ type: "copied", version, message: "自动复制失败，请手动复制下方链接", manualLink: url });
   }
 }

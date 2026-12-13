@@ -93,7 +93,7 @@ function LabInner() {
   const search = useSearchParams().toString();
   const [lab, dispatch] = useReducer(labReducer, search, labFromSearch);
   if (lab.search !== search) dispatch({ type: "navigate", search });
-  const { draft, warnings, submitted, copyState } = lab;
+  const { draft, warnings, submitted, copyState, manualLink } = lab;
   const copyVersion = useRef(0);
   const [names, setNames] = useState<Record<string, string>>({});
   const simulation = useQuery({
@@ -124,8 +124,12 @@ function LabInner() {
 
   function run() {
     if (!submission || loading) return;
-    window.history.replaceState(null, "", submission.path);
     dispatch({ type: "run", submitted: submission });
+    try {
+      window.history.replaceState(null, "", submission.path);
+    } catch {
+      // 地址写入失败不阻断模拟；分享链接仍可通过复制按钮取得。
+    }
     if (submitted) void simulation.refetch();
   }
 
@@ -185,7 +189,7 @@ function LabInner() {
                   <p className={`${hint} tabular-nums`}>{code}</p>
                 </div>
                 <label className="flex min-h-11 w-28 items-center gap-1 rounded-xl border border-border px-2 text-sm focus-within:border-accent">
-                  <input aria-label={`${code} 假设权重（%）`} inputMode="decimal" placeholder="权重"
+                  <input aria-label={`${code} 假设权重（%）`} inputMode="decimal" placeholder="权重" maxLength={24}
                     className="min-w-0 flex-1 text-right tabular-nums outline-none" value={percent}
                     onChange={(e) => edit({ items: items.map((i) => i.code === code ? { code, percent: e.target.value } : i) })} />
                   %
@@ -223,10 +227,10 @@ function LabInner() {
             </select>
           </label>
           <label>假设金额（元）
-            <input className={`${field} mt-1.5 tabular-nums aria-invalid:border-warning`} inputMode="decimal"
+            <input className={`${field} mt-1.5 tabular-nums aria-invalid:border-warning`} inputMode="decimal" maxLength={24}
               aria-invalid={!validAmount(draft.amount)}
               value={draft.amount} onChange={(e) => edit({ amount: e.target.value })} />
-            <span className={hint}>{!validAmount(draft.amount) && "金额无效。"}请输入大于 0 且不超过 10 亿元的金额。</span>
+            <span className={hint}>{!validAmount(draft.amount) && "金额无效。"}请输入 0.01 至 10 亿元的金额。</span>
           </label>
           <button disabled={!submission || loading} onClick={run}
             className="mt-auto inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-foreground font-medium text-background disabled:opacity-40">
@@ -252,6 +256,12 @@ function LabInner() {
         </div>
       </div>
 
+      {manualLink && (
+        <label className="block text-sm">手动复制分享链接
+          <input readOnly value={manualLink} onFocus={(e) => e.currentTarget.select()}
+            className={`${field} mt-1.5`} aria-label="手动复制分享链接" />
+        </label>
+      )}
       {!submitted && <p className={hint}>运行后可查看共同区间、组合价值曲线和贡献分解。分享链接包含基金代码、权重、区间、再平衡方式与假设金额。</p>}
       {loading && (
         <div role="status" className={panel}>

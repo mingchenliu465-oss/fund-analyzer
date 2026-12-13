@@ -37,12 +37,27 @@ export function Scenarios({ draft, valid, onLoad }: {
   const [message, setMessage] = useState("");
   const duplicate = scenarios.some((s) => s.name === name.trim());
 
-  function write(next: LabScenario[], success: string) {
-    try {
+  // 提交时重读最新记录再按名称增删，避免多标签页用旧快照整体覆盖、
+  // 静默删掉另一标签页刚保存的情景；有 Web Locks 时再串行化读改写。
+  async function write(
+    mutate: (fresh: LabScenario[]) => LabScenario[] | null, success: string, conflict: string,
+  ) {
+    const apply = () => {
+      const latest = read();
+      if (latest === undefined) throw new Error("storage unavailable");
+      const next = mutate(parseScenarios(latest).scenarios);
+      if (!next) {
+        setMessage(conflict);
+        return;
+      }
       window.localStorage.setItem(KEY, serializeScenarios(next));
       window.dispatchEvent(new Event(KEY));
       setMessage(success);
       setName("");
+    };
+    try {
+      if (navigator.locks) await navigator.locks.request(KEY, async () => apply());
+      else apply();
     } catch {
       setMessage("写入失败，请检查浏览器存储权限与剩余空间。");
     }
@@ -61,11 +76,15 @@ export function Scenarios({ draft, valid, onLoad }: {
       <form className="my-3 flex gap-2" onSubmit={(e) => {
         e.preventDefault();
         if (valid && name.trim() && !duplicate && raw !== undefined) {
-          write([...scenarios, { ...draft, name }], "情景已保存。");
+          const scenarioName = name.trim();
+          void write(
+            (fresh) => fresh.some((s) => s.name === scenarioName) ? null : [...fresh, { ...draft, name: scenarioName }],
+            "情景已保存。", "名称已存在（可能刚在其他标签页保存），请换一个名称。",
+          );
         }
       }}>
         <input
-          aria-label="情景名称" placeholder="情景名称" value={name}
+          aria-label="情景名称" placeholder="情景名称" value={name} maxLength={100}
           onChange={(e) => { setName(e.target.value); setMessage(""); }}
           className="min-h-11 min-w-0 flex-1 rounded-xl border border-border bg-background px-3 sm:max-w-sm"
         />
@@ -95,7 +114,11 @@ export function Scenarios({ draft, valid, onLoad }: {
             <button aria-label={`删除情景 ${s.name}`} className="grid size-11 place-items-center rounded-lg hover:bg-muted"
               onClick={() => {
                 if (window.confirm(`删除本地情景「${s.name}」？`)) {
-                  write(scenarios.filter((row) => row.name !== s.name), "情景已删除。");
+                  void write(
+                    (fresh) => fresh.some((row) => row.name === s.name)
+                      ? fresh.filter((row) => row.name !== s.name) : null,
+                    "情景已删除。", "该情景已不存在（可能刚在其他标签页删除）。",
+                  );
                 }
               }}>
               <Trash2 size={16} />
