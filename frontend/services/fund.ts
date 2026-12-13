@@ -1366,7 +1366,11 @@ export interface DailyReviewSegment {
 }
 
 export interface DailyReview {
+  /** 兼容旧接口：复盘生成日期，不是净值日期 */
   date: string;
+  generated_date?: string;
+  nav_date?: string | null;
+  nav_dates?: string[];
   provider: "llm" | "rules";
   segments: DailyReviewSegment[];
   summary: string;

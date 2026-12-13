@@ -53,40 +53,110 @@ def _seg(type_: str, text: str) -> dict:
     return {"type": type_, "text": text}
 
 
+def _signed_asset(v: float) -> str:
+    sign = "+" if v > 0 else "-" if v < 0 else ""
+    return f"{sign}{_round_asset(abs(v))}"
+
+
+def _nav_dates(attribution: dict | None) -> list[str]:
+    if not attribution:
+        return []
+    return sorted(
+        {
+            str(c["nav_date"])
+            for c in attribution.get("contributions") or []
+            if c.get("nav_date")
+        }
+    )
+
+
+def _nav_date_phrase(nav_dates: list[str]) -> str:
+    if not nav_dates:
+        return ""
+    if len(nav_dates) == 1:
+        return f"净值日期 {nav_dates[0]}，"
+    return f"净值日期 {nav_dates[0]} 至 {nav_dates[-1]}（各基金净值日不同），"
+
+
 def _build_segments(context: dict) -> list[dict]:
     segments: list[dict] = []
     a = context.get("attribution")
     structure = context.get("structure", {})
 
+    if a is None:
+        return [_seg("提示", "持仓数据暂时不可用，复盘未生成；这不表示暂无持仓。")]
+
+    summary = a.get("summary") or {}
+    summary_status = summary.get("status")
+    contributions = a.get("contributions") or []
+    available_count = len(contributions)
+    unavailable_fund_count = summary.get("unavailable_fund_count") or 0
+    holding_count = summary.get("holding_count")
+    if not isinstance(holding_count, int) or holding_count < available_count:
+        holding_count = available_count + unavailable_fund_count
+    is_partial = summary_status == "partial" or unavailable_fund_count > 0
+    # 同一基金部分批次不可用时，基金数口径会显示“1 只中仅 1 只可用”，
+    # 此时只说部分持仓不可用，不报误导性的基金计数。
+    coverage_text = (
+        f"{holding_count} 只基金中仅 {available_count} 只净值可用"
+        if holding_count > available_count
+        else "部分持仓净值不可用"
+    )
+    # 配置占比只由可用净值的贡献行算出；部分缺失时必须限定口径。
+    has_holding = bool(contributions)
+
     # ── 收益与贡献 ──
-    summary_status = (a.get("summary") or {}).get("status") if a else None
-    has_holding = bool(a and a.get("contributions"))
-    if has_holding and a.get("today_return") is not None:
+    if summary_status == "unavailable":
+        count_text = f"{holding_count} 只基金" if holding_count else "持仓基金"
+        segments.append(
+            _seg(
+                "提示",
+                f"有持仓，但{count_text}净值均不可用；组合收益未计算，"
+                "暂不能判断组合整体涨跌（不是空仓）。",
+            )
+        )
+    elif not contributions:
+        if summary.get("sold_only"):
+            segments.append(_seg("提示", "当前无持有仓位，本净值区间无持仓收益可复盘。"))
+        else:
+            segments.append(_seg("提示", "暂无持仓，今日无收益数据。前往“我的组合”录入持仓后即可生成复盘。"))
+    elif a.get("today_return") is None:
+        segments.append(
+            _seg(
+                "提示",
+                f"{coverage_text}；组合收益未计算，暂不能判断组合整体涨跌。",
+            )
+        )
+    else:
         tr = a["today_return"]
         pct = a.get("today_return_pct")
-        up = tr >= 0
-        pct_text = f"（{'+' if up else ''}{pct:.2f}%）" if pct is not None else "（收益率不可用）"
-        perf = (
-            f"今日组合收益 {'+' if up else ''}{_round_asset(tr)}"
-            f"{pct_text}，整体表现"
-            f"{'上涨' if up else '下跌'}。"
-        )
+        nav_phrase = _nav_date_phrase(_nav_dates(a))
+        if is_partial:
+            perf = (
+                f"{coverage_text}；"
+                f"{nav_phrase}已覆盖部分 {_signed_asset(tr)}，"
+                "暂不能判断组合整体涨跌。"
+            )
+        else:
+            direction = "上涨" if tr > 0 else "下跌" if tr < 0 else "持平"
+            pct_text = (
+                f"（{'+' if pct > 0 else ''}{pct:.2f}%）"
+                if pct is not None
+                else "（收益率不可用）"
+            )
+            perf = (
+                f"{nav_phrase}组合收益 {_signed_asset(tr)}"
+                f"{pct_text}，整体表现{direction}。"
+            )
         segments.append(_seg("收益", perf))
 
-        summary = a.get("summary", {})
+        scope = "已覆盖部分中" if is_partial else ""
         gainer = summary.get("top_gainer_name")
         loser = summary.get("top_loser_name")
         if gainer:
-            segments.append(_seg("贡献", f"主要贡献来自 {gainer}。"))
+            segments.append(_seg("贡献", f"{scope}主要贡献来自 {gainer}。"))
         if loser:
-            segments.append(_seg("拖累", f"拖累来自 {loser}。"))
-    elif summary_status == "unavailable":
-        segments.append(_seg("提示", "持仓净值不可用，今日收益未计算（不是空仓）。"))
-    elif not has_holding:
-        segments.append(_seg("提示", "暂无持仓，今日无收益数据。前往“我的组合”录入持仓后即可生成复盘。"))
-
-    if has_holding and a.get("summary", {}).get("has_stale_nav"):
-        segments.append(_seg("提示", "部分行情待更新，当前收益仅包含可用行情。"))
+            segments.append(_seg("拖累", f"{scope}拖累来自 {loser}。"))
 
     # ── 配置与风险（有持仓时）──
     if has_holding:
@@ -99,7 +169,10 @@ def _build_segments(context: dict) -> list[dict]:
                 allocation = f"固收类占比约 {bond:.0f}%，为主要持仓类型。"
             else:
                 allocation = f"权益类占比约 {equity:.0f}%，固收类占比约 {bond:.0f}%。"
-            segments.append(_seg("配置", allocation + "以上为历史持仓结构描述，不构成投资建议。"))
+            scope = "已覆盖部分中" if is_partial else ""
+            segments.append(
+                _seg("配置", scope + allocation + "以上为历史持仓结构描述，不构成投资建议。")
+            )
 
         if structure.get("risk_level"):
             segments.append(
@@ -119,9 +192,10 @@ def generate_daily_review(provider: str = "llm") -> dict:
     provider 参数：
       - "llm"：优先尝试 LLM，未配置 API key 时自动回退规则引擎（默认）
       - "rules"：强制使用规则引擎
-    返回结构：{ date, provider, segments, summary }
+    返回结构：{ date, generated_date, nav_date, nav_dates, provider, segments, summary }
+    date 为兼容旧前端保留，等于 generated_date（复盘生成日期），不是净值日期。
     """
-    today = date.today().isoformat()
+    generated_date = date.today().isoformat()
 
     # ── 收集上下文（全部来自现有真实数据）──
     attribution = None
@@ -150,7 +224,8 @@ def generate_daily_review(provider: str = "llm") -> dict:
             }
     except Exception as exc:
         logger.warning("Daily review data collection failed: %s", exc)
-        attribution = None
+        # attribution 已取到时保留它，只放弃配置结构；取不到时保持 None，
+        # 规则引擎会明说数据不可用，绝不误报暂无持仓。
 
     context = {
         "attribution": attribution,
@@ -177,13 +252,15 @@ def generate_daily_review(provider: str = "llm") -> dict:
         actual_provider = "rules"
 
     if not segments:
-        segments = [
-            _seg("提示", "暂无持仓，今日无复盘内容。前往“我的组合”录入持仓后即可生成复盘。")
-        ]
+        segments = [_seg("提示", "复盘未生成；这不表示暂无持仓。")]
 
     summary = segments[0]["text"] if segments else ""
+    nav_dates = _nav_dates(attribution)
     return {
-        "date": today,
+        "date": generated_date,
+        "generated_date": generated_date,
+        "nav_date": nav_dates[-1] if nav_dates else None,
+        "nav_dates": nav_dates,
         "provider": actual_provider,
         "segments": segments,
         "summary": summary,

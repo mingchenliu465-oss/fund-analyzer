@@ -272,8 +272,15 @@ export default function ReviewPage() {
                 </Badge>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                {dailyReview?.date ? `${dailyReview.date} · ` : ""}
-                基于你的真实持仓与今日收益归因自动生成，仅供参考
+                {dailyReview?.generated_date || dailyReview?.date
+                  ? `复盘生成于 ${dailyReview.generated_date ?? dailyReview.date} · `
+                  : ""}
+                {dailyReview?.nav_dates && dailyReview.nav_dates.length > 1
+                  ? `净值日期 ${dailyReview.nav_dates[0]} 至 ${dailyReview.nav_dates[dailyReview.nav_dates.length - 1]} · `
+                  : dailyReview?.nav_date
+                    ? `净值日期 ${dailyReview.nav_date} · `
+                    : ""}
+                基于你的真实持仓与最近净值区间收益归因自动生成，仅供参考
               </p>
             </div>
           </div>
