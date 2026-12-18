@@ -256,11 +256,22 @@ export function FundDataNotes({
   ];
 
   return (
-    <section className="mt-8 border border-border">
-      <h2 className="border-b border-border px-4 py-3 text-sm font-semibold">
-        数据说明
-      </h2>
-      <dl>
+    <details className="group mt-8 border border-border">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-sm [&::-webkit-details-marker]:hidden">
+        <span className="font-semibold">数据说明</span>
+        <Badge variant={meta.variant}>{meta.label}</Badge>
+        <span className="text-xs text-muted-foreground">
+          净值日期 {fund.navDate ?? "未知"}
+          {snapshot ? ` · 上次成功数据生成于 ${snapshot}` : ""}
+        </span>
+        <span className="ml-auto text-xs text-muted-foreground group-open:hidden">
+          展开来源与口径
+        </span>
+        <span className="ml-auto hidden text-xs text-muted-foreground group-open:inline">
+          收起
+        </span>
+      </summary>
+      <dl className="border-t border-border">
         {rows.map((row) => (
           <div
             key={row.label}
@@ -271,6 +282,6 @@ export function FundDataNotes({
           </div>
         ))}
       </dl>
-    </section>
+    </details>
   );
 }
